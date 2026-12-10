@@ -83,8 +83,12 @@ object HirePolicy {
         service: QQPetService, policy: FriendPolicy?, selfUin: String, probe: Int = 5, log: (String) -> Unit = {},
         targetCareer: Long = 0, targetDurationMin: Int = 0, maxCollect: Int = Int.MAX_VALUE,
         exclude: Set<String> = emptySet(),
+        extraPool: List<io.github.juwanhwang.autoqqpet.pet.service.FriendApi.Friend> = emptyList(),
     ): List<HireCandidate> {
-        val pool = PetResult.read { service.friend.pool() }.getOrNull().orEmpty()
+        val merged = LinkedHashMap<String, io.github.juwanhwang.autoqqpet.pet.service.FriendApi.Friend>()
+        PetResult.read { service.friend.pool() }.getOrNull().orEmpty().forEach { merged.putIfAbsent(it.uin, it) }
+        extraPool.forEach { merged.putIfAbsent(it.uin, it) }
+        val pool = merged.values
             .filter { it.uin != selfUin && it.petId.isNotEmpty() && it.uin !in exclude && (policy?.isEligible(it.uin, selfUin) ?: true) }
         val designated = policy?.hireList().orEmpty()
         val candidates = designatedFilter(pool.map { it.uin }, designated, policy?.hireListMode() ?: FriendPolicy.MODE_WL)

@@ -28,6 +28,8 @@ class FriendManager(
         private const val SELF_POWER_TTL_MS = 3600_000L
         /** 火花名册多久全量翻一次（好友上千时一次要翻上百页）。 */
         private const val ROSTER_TTL_MS = 6 * 3600_000L
+        /** 群成员池缓存时间：避免每轮 tick 反复翻 0x9b48_0（所选群变更时自动失效）。 */
+        private const val GROUP_POOL_TTL_MS = 30 * 60_000L
 
         /**
          * PK 对手资格集合（纯函数，可单测）：战力已知时只留 ≤ 我方 [marginPct]% 的（资格口径不变）；
@@ -56,6 +58,7 @@ class FriendManager(
     @Volatile private var visitorReadLogged = false
     private var selfPowerAt = 0L
     private val powerCache = HashMap<String, Pair<Long, Long>>()   // petId → (战力, 读取时刻)
+    private var groupPoolCache: Triple<Long, List<Long>, List<FriendApi.Friend>>? = null
 
     /** 我方战力：三属性之和（0x9b62）优先，读不到退回 0x9ad4。 */
     fun selfPower(): Long {
@@ -90,12 +93,89 @@ class FriendManager(
     /** 主动刷名册（QQ 启动与界面“刷新好友列表”）。 */
     fun refreshRoster(): Int = pool().size
 
+    /** 刷新宠物群列表（0x9b47_0）并同步进主存供界面选群。 */
+    fun refreshGroups(): List<PetGroup> {
+        val list = PetResult.read { service.friend.groups() }.getOrNull().orEmpty()
+        if (list.isNotEmpty()) policy.rememberGroups(list)
+        return list
+    }
+
+    /** 读取已勾选目标群的宠物成员池（带 30 分钟缓存；选群列表变化立刻重读；未选群返回空）。 */
+    fun groupMembersPool(now: Long = System.currentTimeMillis(), forceRefresh: Boolean = false): List<FriendApi.Friend> {
+        val codes = policy.selectedGroups()
+        if (codes.isEmpty()) return emptyList()
+        val cached = groupPoolCache
+        if (!forceRefresh && cached != null && cached.second == codes && now - cached.first < GROUP_POOL_TTL_MS) {
+            return cached.third
+        }
+        val members = PetResult.read { service.friend.groupPool(codes) }.getOrNull().orEmpty()
+            .filter { it.uin != selfUin && it.petId.isNotEmpty() }
+        if (members.isNotEmpty()) groupPoolCache = Triple(now, codes, members)
+        return members
+    }
+
+    /** 合并好友池与目标群成员池（按 uin 去重，好友在前）。 */
+    private fun combinedPool(includeGroups: Boolean): List<FriendApi.Friend> {
+        val base = pool()
+        if (!includeGroups) return base
+        val extra = groupMembersPool()
+        if (extra.isEmpty()) return base
+        val out = LinkedHashMap<String, FriendApi.Friend>()
+        base.forEach { out.putIfAbsent(it.uin, it) }
+        extra.forEach { out.putIfAbsent(it.uin, it) }
+        return out.values.toList()
+    }
+
+    /**
+     * 群友踩踩一轮（0x985b_0）：只踩已勾选的目标宠物群成员，跳过自己、今日已踩（含好友火花已踩）、
+     * 今日被拒及互动名单排除项；每轮最多 [perRound] 人，受 [dailyCap] 与随机间隔节流保护。
+     */
+    fun groupPokeRound(perRound: Int, dailyCap: Int, now: Long = System.currentTimeMillis()): Int {
+        val members = groupMembersPool(now)
+        if (members.isEmpty()) return 0
+        val already = policy.groupPokedToday() + policy.pokedToday() + policy.groupSkipToday()
+        val targets = members.filter { f ->
+            f.uin != selfUin && f.uin !in already && policy.isEligible(f.uin, selfUin)
+        }.take(perRound.coerceIn(1, 10))
+        if (targets.isEmpty()) return 0
+        var done = 0
+        for (f in targets) {
+            if (dailyCap > 0 && !policy.tryAcquire("group_poke", dailyCap)) break
+            pace()
+            val r = PetResult.write { service.friend.poke(f.uin) }
+            val repeat = (r as? PetResult.Rejected)?.code == Proto.CODE_POKE_REPEAT
+            when {
+                r.ok || repeat -> {
+                    policy.markGroupPoked(f.uin); done++
+                    daily?.increment("group_poke")
+                }
+                r is PetResult.Rejected -> {
+                    policy.markGroupSkip(f.uin)
+                    log("👥 群友踩踩 ${f.displayName} 被拒（${r.code}），今日跳过")
+                }
+                else -> {
+                    log("👥 群友踩踩 ${f.displayName} 未确认（${r.describe()}），本轮暂停")
+                    break
+                }
+            }
+        }
+        if (done > 0) log("👥 群友本轮踩踩 $done 人（今日已踩群友 ${policy.groupPokedToday().size} 人）")
+        return done
+    }
+
     internal fun pickOpponent(pool: List<FriendApi.Friend>, marginPct: Int = 90): FriendApi.Friend? {
-        val el = pool.filter { policy.isEligible(it.uin, selfUin) }.take(PK_PROBE)
+        val eligible = pool.filter { policy.isEligible(it.uin, selfUin) }
+        val now = System.currentTimeMillis()
+        val cached = eligible.filter { f ->
+            f.power > 0 || powerCache[f.petId]?.let { now - it.second < POWER_TTL_MS } == true
+        }
+        val cachedUins = cached.mapTo(HashSet()) { it.uin }
+        val toProbe = eligible.filter { it.uin !in cachedUins }.shuffled().take(PK_PROBE)
+        val el = cached + toProbe
         val mine = selfPower()
         val cands = el.map { it to friendPower(it) }
         val pick = choose(cands, mine, marginPct)
-        if (pick == null) log("⚔️ 看了 ${cands.size} 个好友，没人战力 ≤ 我方 $mine 的 $marginPct%，本轮不打 PK")
+        if (pick == null) log("⚔️ 看了 ${cands.size} 个对手，没人战力 ≤ 我方 $mine 的 $marginPct%，本轮不打 PK")
         return pick
     }
 
@@ -109,9 +189,9 @@ class FriendManager(
      * **输赢只读结算称号 `.1.18.8`（大获全胜/惜败）**，回包没有就读 0x9874 结算页；绝不拿金币差判（输局也给 15 金币）。
      * 省包：不再前后各读一次数值。输了拉黑（「PK 输了拉黑对方」开着时，用户定的）；读不出输赢不拉黑。
      */
-    fun pkOnce(cap: Int = FriendPolicy.DAY_CAP_PK, marginPct: Int = 90): Boolean {
+    fun pkOnce(cap: Int = FriendPolicy.DAY_CAP_PK, marginPct: Int = 90, includeGroups: Boolean = false): Boolean {
         service.ensurePetId()
-        val opp = pickOpponent(pool(), marginPct) ?: run { log("无通过名单的可用对手"); return false }
+        val opp = pickOpponent(combinedPool(includeGroups), marginPct) ?: run { log("无通过名单的可用对手"); return false }
         if (!policy.tryAcquire("pk", cap)) return false
         val power = friendPower(opp)
         val sid = PetResult.write { service.story.startPk(opp.uin, opp.petId) }.getOrNull()?.storyId.orEmpty()
@@ -183,10 +263,13 @@ class FriendManager(
      * 以好友数值前后差判生效。[oneClick]=true 时改用 0x9b80 一键照顾（服务器会自动花金币补道具，另有上限）。
      * @return 本轮成功照顾的次数
      */
-    fun careRound(floor: Int, cap: Int, oneClick: Boolean, oneClickCap: Int, specific: Pair<String, String>? = null, push: Boolean = false): Int {
+    fun careRound(
+        floor: Int, cap: Int, oneClick: Boolean, oneClickCap: Int,
+        specific: Pair<String, String>? = null, push: Boolean = false, includeGroups: Boolean = false,
+    ): Int {
         service.ensurePetId()
         val targets = if (specific != null) listOf(FriendApi.Friend(specific.first, specific.second, 0, 0))
-        else eligible().shuffled().take(ROUND_FRIENDS)
+        else combinedPool(includeGroups).filter { policy.isEligible(it.uin, selfUin) }.shuffled().take(ROUND_FRIENDS)
         var done = 0
         for (f in targets) {
             if (f.petId.isEmpty()) continue
@@ -245,7 +328,7 @@ class FriendManager(
      *    领取时 f2 传好友 petId。只看好友栏里的人（非好友客户端本地就拦，服务器不认）。
      * 到手 = 领前后金币差；文案 `.1.3.2` 记日志。
      */
-    fun coinBagRound(cap: Int, perRound: Int = 6): Int {
+    fun coinBagRound(cap: Int, perRound: Int = 6, includeGroups: Boolean = false): Int {
         service.ensurePetId()
         var opened = 0
         var gold: Long? = null   // 第一袋开领前才读（没袋就不读）
@@ -273,8 +356,9 @@ class FriendManager(
             return true
         }
 
-        // 先扫好友池：既是好友袋的领取名单，也是自己候选的排除表（事件流里混有好友的袋）
-        val withBag = pool().filter { it.bagId.isNotEmpty() && it.uin != selfUin && !policy.bagBlocked(it.uin) }
+        // 先扫好友池（开启群友福袋时并入已选群成员池）：既是他人袋的领取名单，也是自己候选的排除表
+        val withBag = combinedPool(includeGroups).filter { it.bagId.isNotEmpty() && it.uin != selfUin && !policy.bagBlocked(it.uin) }
+            .distinctBy { it.bagId }
         val friendBagIds = withBag.map { it.bagId }.toSet()
         // 先领自己的
         val ownIds = PetResult.read { service.friend.ownCoinBagIds() }.getOrNull().orEmpty()

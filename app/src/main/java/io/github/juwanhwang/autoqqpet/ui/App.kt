@@ -23,10 +23,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import io.github.juwanhwang.autoqqpet.ui.components.AevumDialogHost
 import io.github.juwanhwang.autoqqpet.ui.data.LiveState
 import io.github.juwanhwang.autoqqpet.ui.screens.AdSweepScreen
 import io.github.juwanhwang.autoqqpet.ui.screens.AboutScreen
@@ -95,6 +97,29 @@ fun AevumApp(live: LiveState, navigator: Navigator, gate: AgreementGate, onExit:
                     MainHost(live, navigator)
                 // }
             }
+            val ctx = LocalContext.current
+            var showAttribution by remember { mutableStateOf(Attribution.needsAck(ctx)) }
+            var updateRelease by remember { mutableStateOf<UpdateChecker.ReleaseInfo?>(null) }
+            LaunchedEffect(showAttribution) {
+                if (!showAttribution && UpdateChecker.shouldAutoCheck(ctx)) {
+                    val res = UpdateChecker.checkNow(ctx)
+                    if (res is UpdateChecker.Outcome.UpdateAvailable && !UpdateChecker.isSkipped(ctx, res.release.tagName)) {
+                        updateRelease = res.release
+                    }
+                }
+            }
+            val activeDialog = when {
+                showAttribution -> Attribution.dialogSpec(ctx, cancelable = false) { showAttribution = false }
+                updateRelease != null -> UpdateChecker.updateDialog(ctx, updateRelease!!, allowSkip = true) { updateRelease = null }
+                else -> null
+            }
+            AevumDialogHost(
+                spec = activeDialog,
+                onClose = {
+                    if (showAttribution) showAttribution = false
+                    else updateRelease = null
+                },
+            )
         }
     }
 }

@@ -154,6 +154,24 @@ class AutoRunner(
         else scheduler.scheduleAt(wallMs, tag)
     }
 
+    private var lastTaskGapSeedEnd = 0L
+    private var lastTaskGapTargetMs = 0L
+    private val itemRejectedSubs = HashSet<String>()
+
+    /** 计算本次任务间隔的唤醒时刻：开启类人防风控时附加随机尾延（同一结案时刻只抽一次，不来回跳）。 */
+    private fun taskGapEndMillis(lastEnd: Long): Long {
+        if (lastEnd <= 0L || config.taskGapSec <= 0) return 0L
+        if (lastEnd != lastTaskGapSeedEnd) {
+            val baseMs = config.taskGapSec * 1000L
+            val extra = if (config.humanJitterOn) {
+                kotlin.random.Random.nextLong(0L, maxOf(8_000L, baseMs / 2L) + 1L)
+            } else 0L
+            lastTaskGapSeedEnd = lastEnd
+            lastTaskGapTargetMs = lastEnd + baseMs + extra
+        }
+        return lastTaskGapTargetMs
+    }
+
     /**
      * 结案时按「上一件结案时刻 + 任务间隔」精确排一次唤醒（与天色不对检查点同一套 armAt 机制），
      * 唤醒即走决策派发。结案那一笔就钉住时刻，不只靠本轮后段的间隔检查接力——天气召回原来
@@ -161,7 +179,12 @@ class AutoRunner(
      * 没设间隔 / 还没有结案时刻 → 不排，返回 false，调用方走原有兜底。
      */
     private fun armTaskGapWake(): Boolean {
-        val at = TaskGapWake.atMillis(daily.lastTaskEnd(), config.taskGapSec) ?: return false
+        val lastEnd = daily.lastTaskEnd()
+        val at = if (config.humanJitterOn) {
+            taskGapEndMillis(lastEnd).takeIf { it > 0L }
+        } else {
+            TaskGapWake.atMillis(lastEnd, config.taskGapSec)
+        } ?: return false
         armAt(at, "task-gap")
         return true
     }
@@ -234,7 +257,10 @@ class AutoRunner(
         // PAUSE（#11）：息屏/夜间暂停命中时本轮不发任何包——连 READY 的读也不发，只在本地排下一次唤醒。
         // 暂停不丢活：到期结算与断点恢复本来就能吃数小时延迟（到期不领也到账、明细与流水事后可对），
         // 恢复后的第一轮就按 SETTLE/认领路径把暂停期间到期的任务续上。
-        val pause = PauseGate.check(config.screenPauseOn, config.nightPauseOn, config.nightPauseStartMin, config.nightPauseEndMin, screenInteractive(), java.time.LocalDateTime.now())
+        val pause = PauseGate.check(
+            config.screenPauseOn, config.nightPauseOn, config.nightPauseStartMin, config.nightPauseEndMin,
+            screenInteractive(), java.time.LocalDateTime.now(), jitterOn = config.humanJitterOn,
+        )
         if (pause != null) {
             view.noteActivity("paused", pause.text)
             if (lastPauseText != pause.text) { log("⏸ ${pause.text}"); lastPauseText = pause.text }
@@ -824,7 +850,9 @@ class AutoRunner(
         activeStep = null
         var why = ""
         var code = ""
+        val fatigueOverride = if (!config.adventureOnly && !scheduleActive) decideOnFatigue(snap) else null
         val d = when {
+            fatigueOverride != null -> { why = fatigueOverride.reason; code = fatigueOverride.cause.ifBlank { "疲劳策略" }; fatigueOverride }
             config.adventureOnly -> { why = "只冒险挡（今日已跑 ${daily.count("adventure")} 次）"; code = "只冒险挡"; decideAdventureOnly(snap) }
             config.solverMode -> solverDecision(snap)
             !scheduleActive -> planner.decide(snap)
@@ -874,15 +902,20 @@ class AutoRunner(
         Kind.STUDY, Kind.WORK, Kind.ADVENTURE -> startMain(d, snap)
         Kind.FEED -> if (care.feed(snap.stamina.toDouble())) { arm(5_000, "after-feed"); "care-feed" } else { arm(30_000, "care"); "喂食未生效，30秒后重试" }
         Kind.BATH -> if (care.bath(snap.clean.toDouble())) { arm(5_000, "after-bath"); "care-bath" } else { arm(30_000, "care"); "洗澡未生效，30秒后重试" }
-        Kind.PK -> { view.noteActivity("pk", "PK 中"); friends?.pkOnce(config.pkMaxPerDay, config.pkMarginPct); arm(20_000, "bypass"); "pk" }
+        Kind.PK -> { view.noteActivity("pk", "PK 中"); friends?.pkOnce(config.pkMaxPerDay, config.pkMarginPct, includeGroups = config.groupOn && config.groupPkOn); arm(20_000, "bypass"); "pk" }
         Kind.IDLE -> {
             val why = idleWhy(d, snap)
             log("🛑 本轮无事可做：$why")
             view.noteActivity("idle", "无事可做：${why.take(40)}")
             if (care.feedBlocked() || care.bathBlocked()) alerts.set(Alerts.IDLE, "无事可做：$why") else alerts.clear(Alerts.IDLE)
-            // 休息默认 5 分钟；福袋扫描点更近时提前醒来扫一轮（扫完仍无事可做会再回到这里重新歇）
             val bagWaitMs = chores.coinBagWaitMs()
-            arm(minOf(5 * 60_000L, bagWaitMs), if (bagWaitMs < 5 * 60_000L) "coinbag" else "idle"); "idle:$why"
+            val sleepMs = if (d.cause == "疲劳休眠") {
+                minOf(FatiguePolicy.msUntilNextDay(java.time.LocalDateTime.now()), bagWaitMs, 30 * 60_000L)
+            } else {
+                minOf(5 * 60_000L, bagWaitMs)
+            }
+            arm(sleepMs, if (bagWaitMs < sleepMs) "coinbag" else if (d.cause == "疲劳休眠") "fatigue-rest" else "idle")
+            "idle:$why"
         }
     }
 
@@ -896,12 +929,53 @@ class AutoRunner(
         return planner.decide(snap)
     }
 
+    /** 通用 8h / 12h 疲劳策略接管：仅在常规模式（最优调度 / 学习优先 / 工作优先）生效，不干涉排班与只冒险。 */
+    private fun decideOnFatigue(snap: Snapshot): Decision? {
+        return when (FatiguePolicy.resolve(config.fatiguePolicy, snap.fatigueMin)) {
+            FatiguePolicy.Action.NORMAL -> null
+            FatiguePolicy.Action.REST_UNTIL_MIDNIGHT -> Decision(
+                Kind.IDLE, "",
+                "今日学工已达 ${snap.fatigueMin / 60}h${snap.fatigueMin % 60}m（${FatiguePolicy.tierPct(snap.fatigueMin)}% 档），按疲劳策略休眠至零点",
+                cause = "疲劳休眠",
+            )
+            FatiguePolicy.Action.ADV_ONLY_OR_REST -> {
+                val usable = if (!snap.advGoldCapped && snap.adventureLeft > 0) snap.adventures.filter { it.canDo } else emptyList()
+                val best = adventureNameScope(usable, config.adventureOnlyName).maxByOrNull { planner.adventureRate(it) }
+                if (best != null) Decision(
+                    Kind.ADVENTURE, best.name,
+                    "满 8 小时转纯冒险（每 ${best.durationSec}s 一轮，今日已跑 ${daily.count("adventure")} 次）",
+                    best.subEventType, cause = "疲劳冒险",
+                ) else Decision(
+                    Kind.IDLE, "",
+                    "满 8 小时后冒险${if (snap.advGoldCapped) "金币已到顶" else "暂无可用"}，按策略休眠至零点",
+                    cause = "疲劳休眠",
+                )
+            }
+            FatiguePolicy.Action.DRAW_CHEAP_COURSE -> {
+                if (!snap.feedBlocked && snap.stamina < config.staminaFloor) {
+                    return Decision(Kind.FEED, "", "疲劳抽隐藏职业前先喂食（体力 ${snap.stamina} < ${config.staminaFloor}）", cause = "疲劳抽职业")
+                }
+                if (!snap.bathBlocked && snap.clean < config.cleanFloor) {
+                    return Decision(Kind.BATH, "", "疲劳抽隐藏职业前先洗澡（清洁 ${snap.clean} < ${config.cleanFloor}）", cause = "疲劳抽职业")
+                }
+                val course = FatiguePolicy.pickDrawCourse(snap.courses, studyTargetAttr(snap), snap.gold, config.goldReserve)
+                if (course != null) Decision(
+                    Kind.STUDY, course.name,
+                    "满 8 小时转廉价短课抽隐藏职业（${course.durationMin}m / 学费 ${course.fee}）",
+                    course.subEventType, cause = "疲劳抽职业",
+                ) else Decision(
+                    Kind.IDLE, "",
+                    "满 8 小时抽隐藏职业：金币不足或无可用短课，休眠至零点",
+                    cause = "疲劳休眠",
+                )
+            }
+        }
+    }
+
     /** 任务间隔还剩多少毫秒（<= 0 = 已歇够或没设间隔）。起算点是上一件任务的结算时刻。 */
     private fun taskGapWaitMs(): Long {
-        val lastEnd = daily.lastTaskEnd()
-        return if (lastEnd > 0 && config.taskGapSec > 0)
-            lastEnd + config.taskGapSec * 1000L - System.currentTimeMillis()
-        else 0L
+        val target = taskGapEndMillis(daily.lastTaskEnd())
+        return if (target > 0L) target - System.currentTimeMillis() else 0L
     }
 
     /**
@@ -1075,8 +1149,8 @@ class AutoRunner(
         }
         // 自动鼓励第 1 次在开工后立刻发（旧版一直如此）；设了 N>1 次时其余由 busy() 按间隔补发
         if (daily.pendingEncourageTarget() > 0) encourageOnce(sid)
-        // 自动用任务加成道具（2026-11-11）：学习/打工各一档，服务器按背包里的 SKU 扣
-        maybeUseTaskItem(sid, effKind, inferred)
+        // 自动用任务加成道具：先查 0x975f f16 核实真实库存与可喝性，再用准确 SKU itemId 调 0x9d9e
+        maybeUseTaskItem(sid, effKind, inferred, raw.subEventType)
         // 天色不对检查：模块派出的冒险都挂记号（含排班，2026-10-19 用户拍板；不想要的人关
         // 「天色不对自动召回」开关即可，不给排班单设开关）。手动/外部故事根本不经这里。
         // 挂记号，并把第一次唤醒提前到检查点——不然短冒险要到到期结算才有 tick，检查窗口早就过了
@@ -1238,26 +1312,59 @@ class AutoRunner(
     private fun cn(k: Kind) = when (k) { Kind.STUDY -> "开课"; Kind.WORK -> "开工"; else -> "冒险" }
 
     /**
-     * 任务加成道具（2026-11-11 抓包定案）：开工成功后按类型查背包（0x9bd5），有就用一颗（0x9d9e）。
-     * 使用命令只传**道具族 id**（学习 356 / 打工 357），服务端按该号背包里的 SKU 扣——不同账号持有什么 SKU 都能用。
-     * 学习每趟限 1 杯（135109），只发一次。任何失败只记日志，不影响任务。
+     * 任务加成道具（经 pet_play.apk 反编译修订）：
+     *  1. 若开启「仅全额时段用道具」，满 8 小时进入疲劳打折档后自动跳过省下道具；
+     *  2. 优先读 0x975f_1（f16 StoreItems）拿到服务端权威的「当前任务可喝道具 + 真实持有数 + 准确 SKU itemId」，
+     *     无库存或当前任务禁用（usable=false）直接跳过，彻底消除 code=135108 撞墙；
+     *  3. 若 0x975f 未带道具列表，则回落到 0x9bd5（用真实数量 .3.2.5 与准确 itemId f2）；
+     *  4. 学习每趟限 1 杯（135109）；若某岗位/课程仍明确拒 135108，当天进程内记忆跳过，不重复白发包。
      */
-    private fun maybeUseTaskItem(sid: String, kind: Kind, inferred: Boolean) {
+    private fun maybeUseTaskItem(sid: String, kind: Kind, inferred: Boolean, sub: Long = 0L) {
         val family = when (kind) { Kind.STUDY -> ItemFamily.STUDY; Kind.WORK -> ItemFamily.WORK; else -> return }
         val on = if (kind == Kind.STUDY) config.studyItemOn else config.workItemOn
         if (!on || sid.isEmpty() || inferred) return
+        val label = if (kind == Kind.STUDY) "学习" else "打工"
+        if (config.itemFullTierOnly && !FatiguePolicy.isFullTier(daily.fatigueMinutes())) {
+            log("🍹 任务道具：今日学工已满 8h（疲劳打折档），按设置省下${label}道具不喝")
+            return
+        }
+        val rejectKey = "${io.github.juwanhwang.autoqqpet.pet.Day.today()}:$family:$sub"
+        if (sub > 0L && rejectKey in itemRejectedSubs) return
         runCatching {
-            val inv = PetResult.read { service.item.inventory(family) }.getOrNull().orEmpty()
-            val stock = inv.firstOrNull { it.count > 0 }
-            if (stock == null) {
-                log("🍹 任务道具：背包里没有${if (kind == Kind.STUDY) "学习" else "打工"}加成道具，跳过")
-                return
+            // 1. 优先从 0x975f 读当前故事权威道具列表（同时包含 usable 与真实持有量）
+            val progProps = PetResult.read { service.story.progress(sid) }.getOrNull()?.props
+                ?.filter { it.family == family || it.family == 0L }.orEmpty()
+            val pick: Pair<Long, String> = if (progProps.isNotEmpty()) {
+                val drinkable = progProps.firstOrNull { it.canDrinkNow }
+                if (drinkable != null) {
+                    drinkable.itemId to drinkable.name
+                } else {
+                    val hasOwned = progProps.any { it.quantity > 0 }
+                    if (!hasOwned) log("🍹 任务道具：背包里没有${label}加成道具，跳过")
+                    else log("🍹 任务道具：当前${label}任务不支持喝该道具（usable=false），跳过")
+                    return
+                }
+            } else {
+                // 2. 兜底读 0x9bd5（f2=itemId, .3.2.5=真实持有量）
+                val inv = PetResult.read { service.item.inventory(family) }.getOrNull().orEmpty()
+                val stock = inv.firstOrNull { it.count > 0 && it.itemId > 0 }
+                if (stock == null) {
+                    log("🍹 任务道具：背包里没有${label}加成道具，跳过")
+                    return
+                }
+                stock.itemId to stock.name
             }
-            when (val r = PetResult.write { service.item.use(family, sid) }) {
-                is PetResult.Ok -> log("🍹 已用一颗${if (kind == Kind.STUDY) "学习" else "打工"}加成道具「${stock.name}」：${r.value}")
-                is PetResult.Rejected ->
-                    if (r.code == 135109) log("🍹 本趟已喝过 1 杯，跳过（${stock.name}）")
-                    else log("🍹 道具使用被拒：${r.describe()}")
+            val (itemId, name) = pick
+            when (val r = PetResult.write { service.item.use(family, sid, itemId) }) {
+                is PetResult.Ok -> log("🍹 已用一颗${label}加成道具「$name」(#$itemId)：${r.value}")
+                is PetResult.Rejected -> when (r.code) {
+                    135109 -> log("🍹 本趟已喝过 1 杯，跳过（$name）")
+                    135108 -> {
+                        if (sub > 0L) itemRejectedSubs += rejectKey
+                        log("🍹 道具使用被拒（今日同档位不再重试）：${r.describe()}")
+                    }
+                    else -> log("🍹 道具使用被拒：${r.describe()}")
+                }
                 else -> log("🍹 道具使用未确认：${r.describe()}")
             }
         }.onFailure { log("🍹 自动用道具出错：${it.message}") }
@@ -1293,8 +1400,10 @@ class AutoRunner(
                 if (!v2.hire) { log("🤝 本轮不雇佣：${v2.reason}"); return null }
             }
         }
+        val groupPool = if (config.groupOn && config.groupHireOn) friends?.groupMembersPool().orEmpty() else emptyList()
         val first = HirePolicy.rankedHireable(service, policy, service.selfUin(), log = log,
-            targetCareer = target?.careerType ?: 0, targetDurationMin = target?.durationMin ?: 0, maxCollect = 1)
+            targetCareer = target?.careerType ?: 0, targetDurationMin = target?.durationMin ?: 0,
+            maxCollect = 1, extraPool = groupPool)
         return if (first.isEmpty()) null else HirePlan(first, null)
     }
 
@@ -1318,9 +1427,10 @@ class AutoRunner(
                 idx < queue.size -> queue[idx++]
                 !freshLoaded -> {
                     freshLoaded = true
+                    val groupPool = if (config.groupOn && config.groupHireOn) friends?.groupMembersPool().orEmpty() else emptyList()
                     queue = queue + HirePolicy.rankedHireable(service, policy, service.selfUin(), log = log,
                         targetCareer = target?.careerType ?: 0, targetDurationMin = target?.durationMin ?: 0,
-                        exclude = tried)
+                        exclude = tried, extraPool = groupPool)
                     continue
                 }
                 else -> null   // 候选试遍 → 自己开工（最后一发）
@@ -1378,7 +1488,7 @@ class AutoRunner(
     private fun bypassPk() {
         val f = friends ?: return
         if (!config.pkOn || java.util.Random().nextInt(3) != 0) return
-        runCatching { f.pkOnce(config.pkMaxPerDay, config.pkMarginPct) }
+        runCatching { f.pkOnce(config.pkMaxPerDay, config.pkMarginPct, includeGroups = config.groupOn && config.groupPkOn) }
     }
 
     private fun pullSettingsIfStale() {

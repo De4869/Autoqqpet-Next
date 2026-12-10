@@ -180,8 +180,28 @@ data class Settlement(val storyId: String, val narrative: List<String>, val rewa
     val attrGain: Long get() = amountOf("力量", "智力", "魅力")
 }
 
-/** 进行中故事的进度轮询（0x975f_1）：叙事流水（字段号未定，按可读文本收；解析时已用 RichText 清洗）。 */
-data class StoryProgress(val storyId: String, val lines: List<String>) {
+/** 0x975f_1 进行中故事里自带的可喝道具条目（f16 StoreItems -> f2 BagItem）。 */
+data class StoryProp(
+    val family: Long,
+    val itemId: Long,
+    val name: String,
+    val quantity: Long,
+    val usable: Boolean,
+    val unusableReason: Int = 0,
+    val useLimit: Long = 0,
+    val usedCount: Long = 0,
+) {
+    /** 当前这趟任务是否真的持有且允许喝下。 */
+    val canDrinkNow: Boolean
+        get() = usable && quantity > 0 && itemId > 0 && (useLimit <= 0 || usedCount < useLimit)
+}
+
+/** 进行中故事的进度轮询（0x975f_1）：叙事流水 + 当前任务可用道具列表（f16 StoreItems）。 */
+data class StoryProgress(
+    val storyId: String,
+    val lines: List<String>,
+    val props: List<StoryProp> = emptyList(),
+) {
     /** 最后一条清洗后仍有实质中文内容的叙事行（图片/样式/URL 行已在解析时丢掉；这里再保险一次）。 */
     val latest: String get() = lines.lastOrNull { io.github.juwanhwang.autoqqpet.pet.parse.RichText.isNarrative(it) }.orEmpty()
 
@@ -262,10 +282,16 @@ data class LikeVisitor(val uin: String, val nick: String, val count: Int, val to
 data class DiaryEntry(val date: String, val uuid: String)
 
 /**
- * 背包里的一格任务道具（0x9bd5）：[family] 是道具族 id（356=学习、357=打工），[count] 是持有数量。
- * 同族可以有多个 SKU（如学习族的高钙奶/咕噜酸奶），使用命令只传族 id。抓包 2026-11-11。
+ * 商城/背包道具条目（0x9bd5）：[family] 是道具族 id（356=学习、357=打工），[itemId] 是具体 SKU id（0x9d9e 必填），
+ * [count] 是持有数量（来自 `.3.2.5` MarketingEntries.p.quantity，不再误把 f2 的 itemId 当数量）。
  */
-data class ItemStack(val family: Long, val count: Long, val name: String, val desc: String)
+data class ItemStack(
+    val family: Long,
+    val count: Long,
+    val name: String,
+    val desc: String,
+    val itemId: Long = 0L,
+)
 
 /**
  * SVIP/VIP 每日礼包（0x9bd4）：[state] 1=可领取、2=已领取；[subActId] 领取时交给 WebSSO 0x9377；
@@ -274,6 +300,15 @@ data class ItemStack(val family: Long, val count: Long, val name: String, val de
 data class VipGift(val state: Int, val subActId: String, val items: List<String>) {
     val claimable: Boolean get() = state == 1 && subActId.isNotEmpty()
 }
+
+/** 0x9b47_0 宠物群列表一项。 */
+data class PetGroup(
+    val groupCode: Long,
+    val groupName: String,
+    val memberCount: Int = 0,
+    val petCount: Int = 0,
+    val authorized: Boolean = false,
+)
 
 /** 0x994a 通知里的“被雇佣”一条：雇主昵名 + 通知时刻（毫秒）。 */
 data class HiredNotice(val employer: String, val atMillis: Long, val scene: Long)

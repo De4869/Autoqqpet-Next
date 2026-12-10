@@ -128,7 +128,7 @@ object SideStore {
         sp.all.forEach { (k, v) ->
             // 只上交界面与恢复需要的部分：名单、自动拉黑记录、最近一次 PK 对手、好友名册
             if (v != null && (k.startsWith("whitelist") || k.startsWith("blacklist") || k.startsWith("friend_list") || k.startsWith("hire_list") ||
-                    k.startsWith("auto:") || k.startsWith("last.pk") || k.startsWith("roster") || k.startsWith("spark"))
+                    k.startsWith("auto:") || k.startsWith("last.pk") || k.startsWith("roster") || k.startsWith("spark") || k.startsWith("group"))
             ) obj.put(k, v)
         }
         obj.put("__at", System.currentTimeMillis())

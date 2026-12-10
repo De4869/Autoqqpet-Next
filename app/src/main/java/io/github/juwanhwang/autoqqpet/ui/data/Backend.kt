@@ -66,10 +66,13 @@ class Backend(context: Context) {
         return true
     }
 
-    /** 发一条 CMD 广播给 QQ 进程（QQ 不在时会丢——设置另有主存兜底，循环每 5 分钟补拉）。 */
+    /** 发一条 CMD 广播给 QQ 进程（带 FLAG_RECEIVER_FOREGROUND 降低小米等 ROM 的后台广播延迟）。 */
     fun send(action: String, extras: Intent.() -> Unit = {}) {
         runCatching {
-            ctx.sendBroadcast(Intent(ACTION_CMD).setPackage(QQ).putExtra("action", action).apply(extras))
+            ctx.sendBroadcast(
+                Intent(ACTION_CMD).setPackage(QQ).addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                    .putExtra("action", action).apply(extras),
+            )
         }
     }
 
@@ -147,6 +150,15 @@ class Backend(context: Context) {
     fun requestCatalog() = send("joblist")
 
     fun requestRoster() = send("roster")
+
+    fun requestGroups() = send("groups")
+
+    /** 目标宠物群白名单整份写回：先写主存副本让界面当场更新，再发 `grouplist` 给 QQ。 */
+    fun setGroupList(codes: Collection<Long>) = guard {
+        val csv = codes.filter { it > 0L }.distinct().joinToString(",")
+        Store.mergeFriendsLocal(ctx, mapOf(io.github.juwanhwang.autoqqpet.pet.FriendPolicy.KEY_GROUP_LIST to csv))
+        send("grouplist") { putExtra("op", "set").putExtra("codes", csv) }
+    }
 
     fun requestDiag() = send("diag")
 
@@ -318,8 +330,9 @@ class Backend(context: Context) {
         const val KEY_AUTO_GOAL = "auto_goal"
         const val SETOPT = "setopt"
         const val KEY_ALERT_DISMISSED = "alert_dismissed"
-        const val PROJECT_URL = "https://github.com/Juwan-Hwang/Autoqqpet"
-        const val ISSUE_URL = "https://github.com/Juwan-Hwang/Autoqqpet/issues/new"
-        const val GROUP_URL = "https://t.me/Juwan_H"
+        const val PROJECT_URL = io.github.juwanhwang.autoqqpet.ui.Attribution.PROJECT_URL
+        const val UPSTREAM_URL = io.github.juwanhwang.autoqqpet.ui.Attribution.UPSTREAM_URL
+        const val ISSUE_URL = io.github.juwanhwang.autoqqpet.ui.Attribution.ISSUE_URL
+        const val GROUP_URL = ""
     }
 }

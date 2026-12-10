@@ -36,18 +36,55 @@ object PauseGate {
         }
     }
 
+    /** 夜间漂移最大幅度（分钟）：每天按日期稳定随机漂移 ±12 分钟，避免同一晚来回抖动又消除固定时刻特征。 */
+    const val NIGHT_DRIFT_MAX_MIN = 12
+
+    /** 确定性按日随机偏移（-maxMinutes..+maxMinutes），纯函数可单测。 */
+    fun dailyDriftMinutes(epochDay: Long, salt: Int, maxMinutes: Int = NIGHT_DRIFT_MAX_MIN): Int {
+        if (maxMinutes <= 0) return 0
+        val mixed = ((epochDay * 1103515245L + salt * 1234567L) xor (epochDay shl 13))
+        val span = maxMinutes * 2 + 1
+        val idx = ((mixed % span) + span) % span
+        return idx.toInt() - maxMinutes
+    }
+
+    /** 按分钟回绕平移到 0..1439。 */
+    fun shiftMinute(baseMin: Int, driftMin: Int): Int = ((baseMin + driftMin) % 1440 + 1440) % 1440
+
     /**
      * @param screenOn 息屏暂停开关；[nightOn] 夜间暂停开关（任一生效即暂停，同时生效取并集）
      * @param nightStartMin / [nightEndMin] 夜间时段起止（当天第几分钟，来自设置）
      * @param interactive 屏幕当前是否亮着（QQ 进程侧 PowerManager.isInteractive）
+     * @param jitterOn 是否开启类人随机漂移（夜间时段起止每天随机偏移 ±12 分钟）
      * @return 命中返回 [Pause]，否则 null。夜间与息屏同时命中时按夜间算（一次睡到时段结束再复查屏幕）。
      */
-    fun check(screenOn: Boolean, nightOn: Boolean, nightStartMin: Int, nightEndMin: Int, interactive: Boolean, now: LocalDateTime): Pause? {
-        if (nightOn && inWindow(now.toLocalTime(), nightStartMin, nightEndMin)) {
-            val endToday = now.toLocalDate().atTime(nightEndMin / 60, nightEndMin % 60)
-            val end = if (endToday.isAfter(now)) endToday else endToday.plusDays(1)
-            val ms = Duration.between(now, end).toMillis().coerceAtLeast(1_000L)
-            return Pause("夜间暂停中（${SparkTonight.hhmm(nightStartMin)}–${SparkTonight.hhmm(nightEndMin)} 不发包）", ms)
+    fun check(
+        screenOn: Boolean,
+        nightOn: Boolean,
+        nightStartMin: Int,
+        nightEndMin: Int,
+        interactive: Boolean,
+        now: LocalDateTime,
+        jitterOn: Boolean = false,
+    ): Pause? {
+        if (nightOn && nightStartMin != nightEndMin) {
+            val (effStart, effEnd) = if (jitterOn) {
+                val dayKey = if (nightStartMin > nightEndMin && now.toLocalTime().hour * 60 + now.toLocalTime().minute < nightEndMin + NIGHT_DRIFT_MAX_MIN) {
+                    now.toLocalDate().minusDays(1).toEpochDay()
+                } else {
+                    now.toLocalDate().toEpochDay()
+                }
+                val s = shiftMinute(nightStartMin, dailyDriftMinutes(dayKey, 1))
+                val e = shiftMinute(nightEndMin, dailyDriftMinutes(dayKey, 2))
+                if (s == e) nightStartMin to nightEndMin else s to e
+            } else nightStartMin to nightEndMin
+            if (inWindow(now.toLocalTime(), effStart, effEnd)) {
+                val endToday = now.toLocalDate().atTime(effEnd / 60, effEnd % 60)
+                val end = if (endToday.isAfter(now)) endToday else endToday.plusDays(1)
+                val ms = Duration.between(now, end).toMillis().coerceAtLeast(1_000L)
+                val tag = if (jitterOn) "·随机漂移" else ""
+                return Pause("夜间暂停中（${SparkTonight.hhmm(effStart)}–${SparkTonight.hhmm(effEnd)} 不发包$tag）", ms)
+            }
         }
         if (screenOn && !interactive) return Pause("息屏暂停中（亮屏后继续）", SCREEN_RECHECK_MS)
         return null

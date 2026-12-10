@@ -327,7 +327,7 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
             }
             item(key = "footer") {
                 Text(
-                    "Autoqqpet · v${BuildConfig.VERSION_NAME}",
+                    "${io.github.juwanhwang.autoqqpet.ui.Attribution.APP_NAME} · v${BuildConfig.VERSION_NAME}\n基于 ${io.github.juwanhwang.autoqqpet.ui.Attribution.ORIGINAL_AUTHOR} / ${io.github.juwanhwang.autoqqpet.ui.Attribution.ORIGINAL_PROJECT} 二次开发",
                     style = AevumType.caption, color = c.inkMuted, textAlign = TextAlign.Center,
                     modifier = Modifier
                         .testTag("footer")
@@ -814,9 +814,21 @@ private fun fmt(d: Double): String = if (d % 1.0 == 0.0) d.toLong().toString() e
 private fun Today(snap: PetSnapshot) {
     val c = Aevum.colors
     val t = snap.today
+    val swSec = t?.let { if (it.studyWorkSec >= 0) it.studyWorkSec else it.studyWorkMinutes * 60 } ?: 0
+    val swMin = maxOf(t?.studyWorkMinutes ?: 0, swSec / 60)
+    val fatigue = if (t != null) io.github.juwanhwang.autoqqpet.optimizer.FatiguePolicy.statusOf(swMin) else null
     Column(Modifier.testTag("today")) {
         SectionLabel("今天", trailing = {
-            if (t?.tired == true) Pill("学工已疲劳", c.care, glyph = Glyphs.Moon)
+            if (fatigue != null) {
+                val tierTint = when (fatigue.tierPct) {
+                    100 -> c.success
+                    25 -> c.warning
+                    else -> c.danger
+                }
+                Pill(fatigue.badge, tierTint, glyph = if (fatigue.tierPct < 100) Glyphs.Moon else Glyphs.Sparkle)
+            } else if (t?.tired == true) {
+                Pill("学工已疲劳", c.care, glyph = Glyphs.Moon)
+            }
         })
         AevumCard(contentPadding = PaddingValues(Space.lg)) {
             Row(Modifier.fillMaxWidth()) {
@@ -826,7 +838,6 @@ private fun Today(snap: PetSnapshot) {
             }
             Spacer(Modifier.height(Space.lg))
             // 只算已完成：次数与时长同源。某一类次数为 0 且时长为 0 → 不显示它的时长，构成条也不画
-            val swSec = t?.let { if (it.studyWorkSec >= 0) it.studyWorkSec else it.studyWorkMinutes * 60 } ?: 0
             val advSec = t?.let { if (it.adventureSec >= 0) it.adventureSec else it.adventureMinutes * 60 } ?: 0
             val swShown = t != null && (t.study + t.work > 0 || swSec > 0)
             val advShown = t != null && (t.adventure > 0 || advSec > 0)
@@ -847,6 +858,38 @@ private fun Today(snap: PetSnapshot) {
                     if (swShown) Text("学工 ${Copy.durationSec(swSec)}", style = AevumType.label, color = c.inkMuted, modifier = Modifier.weight(1f))
                     else Spacer(Modifier.weight(1f))
                     if (advShown) Text("冒险 ${Copy.durationSec(advSec)}", style = AevumType.label, color = c.inkMuted)
+                }
+            }
+            if (fatigue != null) {
+                Spacer(Modifier.height(Space.md))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("疲劳三档（8h/12h）", style = AevumType.caption, color = c.inkMuted, modifier = Modifier.weight(1f))
+                    Text(fatigue.detail, style = AevumType.caption, color = when (fatigue.tierPct) {
+                        100 -> c.success
+                        25 -> c.warning
+                        else -> c.danger
+                    })
+                }
+                Spacer(Modifier.height(Space.xs))
+                Row(Modifier.fillMaxWidth().height(6.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    // 第一段：0–8h（100% 全额）占 8/16 宽
+                    Box(Modifier.weight(2f).fillMaxSize().clip(RoundedCornerShape(50)).background(c.sunken)) {
+                        if (fatigue.fullFrac > 0f) {
+                            Box(Modifier.fillMaxWidth(fatigue.fullFrac).fillMaxSize().clip(RoundedCornerShape(50)).background(c.success))
+                        }
+                    }
+                    // 第二段：8–12h（25% 二五折）占 4/16 宽
+                    Box(Modifier.weight(1f).fillMaxSize().clip(RoundedCornerShape(50)).background(c.sunken)) {
+                        if (fatigue.quarterFrac > 0f) {
+                            Box(Modifier.fillMaxWidth(fatigue.quarterFrac).fillMaxSize().clip(RoundedCornerShape(50)).background(c.warning))
+                        }
+                    }
+                    // 第三段：12h+（10% 一折）占 4/16 宽
+                    Box(Modifier.weight(1f).fillMaxSize().clip(RoundedCornerShape(50)).background(c.sunken)) {
+                        if (fatigue.lowFrac > 0f) {
+                            Box(Modifier.fillMaxWidth(fatigue.lowFrac).fillMaxSize().clip(RoundedCornerShape(50)).background(c.danger))
+                        }
+                    }
                 }
             }
         }

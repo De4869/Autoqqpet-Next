@@ -1,16 +1,16 @@
 <p align="center">
-  <img src="art/ic_launcher_v2.png" width="120" height="120" alt="Autoqqpet 图标：一只头顶小芽的白色团子">
+  <img src="art/ic_launcher_v2.png" width="120" height="120" alt="Autoqqpet Next 图标：一只头顶小芽的白色团子">
 </p>
 
-<h1 align="center">Autoqqpet</h1>
+<h1 align="center">Autoqqpet Next</h1>
 
-<p align="center"><b>QQ 宠物，交给它照看。</b><br>
-学习、打工、冒险、喂食洗澡，按你的意思安排，在你自己的手机 QQ 里自己跑。</p>
+<p align="center"><b>QQ 宠物自动托管 · 社区延续维护版</b><br>
+基于原作者 <a href="https://github.com/Juwan-Hwang">Juwan Hwang</a> 的开源项目 <a href="https://github.com/Juwan-Hwang/Autoqqpet">Autoqqpet</a> 二次开发与持续维护。</p>
 
 <p align="center">
-  <a href="https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases/latest"><b>下载最新版</b></a>
+  <a href="https://github.com/De4869/Autoqqpet-Next/releases"><b>下载 / 发布</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases">更新日志</a>
+  <a href="https://github.com/Juwan-Hwang/Autoqqpet">上游原项目</a>
   &nbsp;·&nbsp;
   <a href="LICENSE.md">源码许可</a>
   &nbsp;·&nbsp;
@@ -20,12 +20,38 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases/latest"><img src="https://img.shields.io/github/v/release/Xposed-Modules-Repo/com.juwanh.autoqqpet" alt="最新版本"></a>
-  <a href="https://github.com/Xposed-Modules-Repo/com.juwanh.autoqqpet/releases"><img src="https://img.shields.io/github/downloads/Xposed-Modules-Repo/com.juwanh.autoqqpet/total" alt="总下载量"></a>
+  <img src="https://img.shields.io/badge/Version-v2.3.0-2B7DE9" alt="版本 v2.3.0">
+  <img src="https://img.shields.io/badge/Package-io.github.de4869.autoqqpet.next-4B8B3B" alt="独立包名可共存">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84" alt="Android 8.0 以上">
   <img src="https://img.shields.io/badge/LSPosed-模块-009688" alt="LSPosed 模块">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/源码许可-PolyForm%20Noncommercial%201.0.0-8899BB" alt="源码许可：PolyForm Noncommercial 1.0.0"></a>
 </p>
+
+---
+
+> ### 致谢原作者与开源声明
+>
+> 本项目 **Autoqqpet Next**（独立包名 `io.github.de4869.autoqqpet.next`，可与原版共存）基于 **[Juwan-Hwang/Autoqqpet](https://github.com/Juwan-Hwang/Autoqqpet)**（v2.2.1）二次开发，**衷心感谢原作者 Juwan Hwang 的无私开源、核心架构设计与大量 QQ 宠物协议逆向分析工作！**
+>
+> - `Required Notice: Copyright © 2026 Juwan Hwang (https://github.com/Juwan-Hwang/Autoqqpet)`
+> - 延续原项目 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 协议：**永久免费、严格非商用、不收集任何数据**。
+> - 本分支的问题反馈请提交至 [De4869/Autoqqpet-Next/issues](https://github.com/De4869/Autoqqpet-Next/issues)，请勿打扰上游原仓库。
+
+---
+
+## v2.3.0（Autoqqpet Next）相对原版 v2.2.1 的新增与修复
+
+| 类别 | 改动说明 |
+| --- | --- |
+| **QQ 9.3.90+ 跨版本适配** | 重构广告激励组件 `RewardAdApi` 为基于非混淆锚点的跨版本动态发现 + 纯 Kotlin DEX 描述符回退，修复 QQ 9.3.90 报「广告组件不可用」问题（实测结算广告正常领取）。 |
+| **省电保活模式（默认开）** | 新增「省电保活模式」开关：取消常驻 `PARTIAL_WAKE_LOCK`，仅在闹钟逾期待查与恢复 QQ 时短暂持锁 15 秒并自适应降低巡检频率；可随时切回传统强保活。 |
+| **完整「群友互动」** | 接入 `0x9b47_0`（宠物群列表）与 `0x9b48_0`（群成员含 `.21` 福袋），支持**显式选群白名单**（默认关闭，不选群不碰任何群），涵盖群友踩踩、群友 PK（带 6h 战力缓存 + 随机采样）、领群友福袋、替群友照顾与雇佣群友打工。 |
+| **通用 8h / 12h 疲劳策略** | 新增「满 8 小时后策略」：可选按原调度继续、满 8h 转纯冒险（池底后休眠到零点）、满 8h/12h 直接休眠省电降风控、满 8h 转廉价短课抽隐藏职业。 |
+| **根治任务道具 `code=135108`** | 修正 `0x9bd5` 真实持有量与 SKU `itemId` 解析，优先读 `0x975f` 字段 16 权威可喝清单并用准确 `itemId` 调用 `0x9d9e`，新增「仅全额时段用道具」（满 8h 后省下饮料）。 |
+| **类人随机防风控（默认开）** | 任务间隔自动叠加随机尾延，夜间暂停起止时刻每日按日期随机漂移 `±12` 分钟，消除机械定周期特征。 |
+| **首页升级** | 「今天」卡片新增 **三档疲劳进度条（0–8h / 8–12h / 12h+）**；「属性与经验」卡片新增 **隐藏职业偏科进度条**（距 `2.4×` 解锁线参考）。 |
+| **配置与排班导出/导入** | 支持一键导出/导入设置、排班与名单为 JSON 备份文件（导入自动过滤 `auto_on` 防误触）。 |
+| **致谢弹窗与自动更新** | 首次启动展示原作者致谢、原项目地址与本分支更新地址弹窗；关于页新增「上游与致谢」卡片，并内置 GitHub Releases 自动检查更新（每 6h 仅只读查新版，设置中可关闭）。 |
 
 ---
 
@@ -34,7 +60,6 @@
 > 1. **完全免费。** 没有内购、会员、广告，也不收集任何数据。向你收费、卖“激活码”“内部版”的，都是别人二次打包的。
 > 2. **风险自负。** 它调用手机 QQ 自己的宠物接口，属于非官方自动化。平台可能限制功能或封号，通常无法申诉。请只在你自己的账号与设备上使用。
 > 3. **与腾讯无关。** 本项目不是官方产品，也没有获得任何授权或背书。
-> 4. **不再积极维护。** 源码按现状提供，作者基本不再改动代码；Issue 不保证回复，PR 不保证合并。
 
 ---
 

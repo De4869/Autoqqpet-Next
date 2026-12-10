@@ -53,6 +53,10 @@ object Commands {
     val FRIEND_STATUS = op("OidbSvcTrpcTcp.0x9875_1")
     val PK_POWER = op("OidbSvcTrpcTcp.0x9ad4_1")
     val PK_FRIEND_LIST = op("OidbSvcTrpcTcp.0x985d_0")
+    /** 我的 QQ 宠物群列表 `{1:游标}`；回包 f1 重复 `{1:群号,2:群名,3:群人数,4:群宠物数,5:是否已授权}`，f2 游标，f3 hasMore。真机 2026-12-10 QQ9.3.90 实测 + pet_friend 反编译确认。 */
+    val PET_GROUP_LIST = op("OidbSvcTrpcTcp.0x9b47_0")
+    /** 指定 QQ 群的宠物成员列表 `{1:群号(varint), 2:游标}`；回包 f1 群名、f2 宠物数、f6 富成员(同 0x985d 结构含 .21 福袋)、f3 兜底成员、f4 游标、f5 hasMore。真机 2026-12-10 QQ9.3.90 实测 + pet_friend 反编译确认。 */
+    val PET_GROUP_MEMBERS = op("OidbSvcTrpcTcp.0x9b48_0")
     /** 课程/岗位/冒险目录（按 f1 区分场景；冒险目录 f100=3）。 */
     val SCENE_CATALOG = op("OidbSvcTrpcTcp.0x9ab2_1")
     /** 学园阶段/职业总览。 */

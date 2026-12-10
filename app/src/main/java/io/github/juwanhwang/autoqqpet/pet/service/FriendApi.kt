@@ -8,6 +8,7 @@ import io.github.juwanhwang.autoqqpet.pet.CoinBag
 import io.github.juwanhwang.autoqqpet.pet.FriendStatus
 import io.github.juwanhwang.autoqqpet.pet.HiredNotice
 import io.github.juwanhwang.autoqqpet.pet.LikeVisitor
+import io.github.juwanhwang.autoqqpet.pet.PetGroup
 import io.github.juwanhwang.autoqqpet.pet.SparkEntry
 import io.github.juwanhwang.autoqqpet.pet.parse.Parsers
 
@@ -44,6 +45,54 @@ class FriendApi(private val s: PetSession) {
             p.items.forEach { out.putIfAbsent(it.uin, Friend(it.uin, it.petId, it.powerF3, it.powerF4, it.nick, it.bagId)) }
             if (p.cursor == null || !p.hasMore || p.cursor == cursor || out.size == before) break
             cursor = p.cursor
+        }
+        return out.values.toList()
+    }
+
+    /** 宠物群列表 PET_GROUP_LIST(0x9b47_0)：首页空 body，翻页 `{1: cursor}`。 */
+    fun groups(maxPages: Int = 10): List<PetGroup> {
+        val out = LinkedHashMap<Long, PetGroup>()
+        var cursor = ""
+        var page = 0
+        while (page++ < maxPages) {
+            val body = if (cursor.isEmpty()) ByteArray(0) else pb { str(1, cursor) }
+            val p = runCatching { Parsers.groupListPage(s.read(Commands.PET_GROUP_LIST, body)) }.getOrNull() ?: break
+            val before = out.size
+            p.items.forEach { out.putIfAbsent(it.groupCode, it) }
+            if (!p.hasMore || p.cursor.isEmpty() || p.cursor == cursor || out.size == before) break
+            cursor = p.cursor
+        }
+        return out.values.toList()
+    }
+
+    /** 指定群的宠物成员分页 PET_GROUP_MEMBERS(0x9b48_0)：`{1: groupCode(varint), [2: cursor]}`。 */
+    fun groupMembers(groupCode: Long, maxPages: Int = 10): List<Friend> {
+        if (groupCode <= 0L) return emptyList()
+        val out = LinkedHashMap<String, Friend>()
+        var cursor = ""
+        var page = 0
+        while (page++ < maxPages) {
+            val body = pb {
+                num(1, groupCode)
+                if (cursor.isNotEmpty()) str(2, cursor)
+            }
+            val p = runCatching { Parsers.groupMembersPage(s.read(Commands.PET_GROUP_MEMBERS, body)) }.getOrNull() ?: break
+            val before = out.size
+            p.items.forEach { out.putIfAbsent(it.uin, Friend(it.uin, it.petId, it.powerF3, it.powerF4, it.nick, it.bagId)) }
+            if (!p.hasMore || p.cursor.isEmpty() || p.cursor == cursor || out.size == before) break
+            cursor = p.cursor
+        }
+        return out.values.toList()
+    }
+
+    /** 汇总多个目标群的宠物成员（按 uin 去重）。 */
+    fun groupPool(groupCodes: Collection<Long>, maxPagesPerGroup: Int = 5): List<Friend> {
+        val out = LinkedHashMap<String, Friend>()
+        for (code in groupCodes.distinct()) {
+            if (code <= 0L) continue
+            for (m in groupMembers(code, maxPagesPerGroup)) {
+                out.putIfAbsent(m.uin, m)
+            }
         }
         return out.values.toList()
     }

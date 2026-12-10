@@ -105,12 +105,16 @@ class SideTasks(
             sparkTonightStep(f)
             step((config.friendCareOn || config.friendOneClickOn) && due("fcare", FRIEND_CARE_EVERY_MS)) {
                 val n = f.careRound(config.friendCareFloor, config.friendCareMaxPerDay, oneClick = config.friendOneClickOn && !config.friendCareOn,
-                    oneClickCap = config.friendOneClickMaxPerDay, push = config.feedPushOn)
+                    oneClickCap = config.friendOneClickMaxPerDay, push = config.feedPushOn, includeGroups = config.groupOn && config.groupCareOn)
                 if (n > 0) "代照顾好友 $n 次" else null
             }
             step(config.coinBagOn && due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L)) {
-                val n = f.coinBagRound(config.coinBagMaxPerDay, config.sparkPerRound)
+                val n = f.coinBagRound(config.coinBagMaxPerDay, config.sparkPerRound, includeGroups = config.groupOn && config.groupCoinBagOn)
                 if (n > 0) "领福袋 $n 个" else null
+            }
+            step(config.groupOn && config.groupPokeOn && due("grouppoke", SPARK_EVERY_MS)) {
+                val n = f.groupPokeRound(config.sparkPerRound, config.groupPokeMaxPerDay)
+                if (n > 0) "群友踩踩 $n 人" else null
             }
         }
         return done

@@ -51,6 +51,30 @@ class FriendPolicy(context: Context) {
         const val KEY_FRIEND_LIST_MODE = "friend_list_mode"
         const val KEY_HIRE_LIST_MODE = "hire_list_mode"
         const val KEY_SPARK_LIST_MODE = "spark_list_mode"
+        /** 宠物群名册：`群号⋄群名⋄宠物数~…`（由 0x9b47_0 刷新并同步进主存供界面选群）。 */
+        const val KEY_GROUPS_ROSTER = "groups_roster"
+        const val KEY_GROUPS_AT = "groups_at"
+        /** 已勾选的目标宠物群（csv 群号，显式白名单：为空则不触碰任何群）。 */
+        const val KEY_GROUP_LIST = "group_list"
+        /** 今天已踩过的群友 uin：`日号;uin;uin…`。 */
+        const val KEY_GROUP_POKED = "group_poked"
+        /** 今天踩被拒而跳过的群友 uin：`日号;uin;uin…`。 */
+        const val KEY_GROUP_SKIP = "group_skip"
+
+        /** 群名册编码与解码（纯函数，界面进程与 QQ 进程共用）。 */
+        fun encodeGroups(items: List<PetGroup>): String = items.joinToString("~") { g ->
+            val safeName = g.groupName.replace("⋄", "").replace("~", "").ifBlank { g.groupCode.toString() }
+            "${g.groupCode}⋄$safeName⋄${g.petCount}"
+        }
+
+        fun decodeGroups(text: String): List<PetGroup> = text.split("~").mapNotNull { entry ->
+            val f = entry.split("⋄")
+            val code = f.getOrNull(0)?.trim()?.toLongOrNull() ?: return@mapNotNull null
+            if (code <= 0L) return@mapNotNull null
+            val name = f.getOrNull(1)?.trim().orEmpty().ifBlank { code.toString() }
+            val pets = f.getOrNull(2)?.trim()?.toIntOrNull() ?: 0
+            PetGroup(groupCode = code, groupName = name, petCount = pets)
+        }
 
         /** 名单放行（纯函数，可单测）：名单为空恒放行；白名单模式只放行名单内，黑名单模式只放行名单外。 */
         fun listAllows(mode: String, list: Set<String>, uin: String): Boolean =
@@ -162,7 +186,7 @@ class FriendPolicy(context: Context) {
             return (lp.drop(1) + bp.drop(1)).filter { it.isNotEmpty() }.distinct()
                 .joinToString(";", prefix = (lp.firstOrNull() ?: "") + ";")
         }
-        for (k in listOf(KEY_SPARK_POKED, "bags")) {
+        for (k in listOf(KEY_SPARK_POKED, KEY_GROUP_POKED, "bags")) {
             if (obj.has(k)) ed.putString(k, dayList(k, obj.optString(k, "")))
         }
         obj.keys().forEach { k ->
@@ -183,6 +207,10 @@ class FriendPolicy(context: Context) {
         }
         if (obj.has(KEY_ROSTER_AT) && rosterAt() > (obj.optString(KEY_ROSTER_AT, "").toLongOrNull() ?: 0L)) {
             ed.putString("roster", prefs.getString("roster", "") ?: "").putString(KEY_ROSTER_AT, rosterAt().toString())
+        }
+        if (obj.has(KEY_GROUPS_AT) && groupsAt() > (obj.optString(KEY_GROUPS_AT, "").toLongOrNull() ?: 0L)) {
+            ed.putString(KEY_GROUPS_ROSTER, prefs.getString(KEY_GROUPS_ROSTER, "") ?: "")
+                .putString(KEY_GROUPS_AT, groupsAt().toString())
         }
         if (obj.has("sparks_at") && (prefs.getString("sparks_at", "")?.toLongOrNull() ?: 0L) >
             (obj.optString("sparks_at", "").toLongOrNull() ?: 0L)) {
@@ -395,6 +423,34 @@ class FriendPolicy(context: Context) {
      */
     fun hireReuseAllowed(uin: String, selfUin: String?): Boolean =
         isEligible(uin, selfUin) && HirePolicy.designatedAllows(uin, hireList(), hireListMode())
+
+    // ---- 宠物群名册与目标群白名单（显式白名单：未选群不触发任何群互动）----
+    fun rememberGroups(items: List<PetGroup>, at: Long = System.currentTimeMillis()) {
+        if (items.isEmpty()) return
+        prefs.edit().putString(KEY_GROUPS_ROSTER, encodeGroups(items)).putString(KEY_GROUPS_AT, at.toString()).apply()
+        syncUp()
+    }
+
+    fun groupsRoster(): List<PetGroup> = decodeGroups(prefs.getString(KEY_GROUPS_ROSTER, "") ?: "")
+    fun groupsAt(): Long = prefs.getString(KEY_GROUPS_AT, "")?.toLongOrNull() ?: 0L
+
+    fun selectedGroups(): List<Long> =
+        csv(prefs.getString(KEY_GROUP_LIST, "") ?: "").mapNotNull { it.toLongOrNull() }.filter { it > 0L }.distinct()
+
+    fun setSelectedGroups(codes: Collection<Long>) {
+        val clean = codes.filter { it > 0L }.distinct().joinToString(",")
+        prefs.edit().putString(KEY_GROUP_LIST, clean).apply()
+        syncUp()
+    }
+
+    fun groupPokedToday(): Set<String> = daySet(KEY_GROUP_POKED)
+    fun markGroupPoked(uin: String) {
+        putDaySet(KEY_GROUP_POKED, groupPokedToday() + uin)
+        syncUp()
+    }
+
+    fun groupSkipToday(): Set<String> = daySet(KEY_GROUP_SKIP)
+    fun markGroupSkip(uin: String) = putDaySet(KEY_GROUP_SKIP, groupSkipToday() + uin)
 
     private fun csv(s: String): Set<String> = s.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
 }

@@ -23,6 +23,7 @@ import io.github.juwanhwang.autoqqpet.pet.FriendStatus
 import io.github.juwanhwang.autoqqpet.pet.OwnPetProfile
 import io.github.juwanhwang.autoqqpet.pet.PKPower
 import io.github.juwanhwang.autoqqpet.pet.PageRules
+import io.github.juwanhwang.autoqqpet.pet.PetGroup
 import io.github.juwanhwang.autoqqpet.pet.PetValues
 import io.github.juwanhwang.autoqqpet.pet.Reward
 import io.github.juwanhwang.autoqqpet.pet.SceneOption
@@ -167,21 +168,84 @@ object Parsers {
      */
     fun pkPage(body: ByteArray): PkPage {
         val root = parse(body)
-        val items = ProtoBuf.repeated(root, 1).mapNotNull {
-            val profile = ProtoBuf.sub(it, 1)
-            val user = ProtoBuf.sub(it, 2)
-            val power = ProtoBuf.sub(it, 14)
-            val petId = ProtoBuf.firstString(profile, 8)
-            val oldUin = ProtoBuf.firstVarint(user, 1)
-            val uin = if (oldUin > 0) oldUin.toString() else uinOf(profile, 5)
-            if (petId.isEmpty() || uin.isEmpty() || uin == "0") null
-            else PkItem(
-                uin, petId, ProtoBuf.firstVarint(power, 3), ProtoBuf.firstVarint(power, 4),
-                if (oldUin > 0) ProtoBuf.firstString(user, 2).ifBlank { ProtoBuf.firstString(profile, 1) } else ProtoBuf.firstString(profile, 1),
-                bagId = bagIdOf(ProtoBuf.firstBytes(it, 21)),
+        val items = ProtoBuf.repeated(root, 1).mapNotNull { parseRichFriendItem(it) }
+        return PkPage(items, root[2]?.firstOrNull(), ProtoBuf.firstVarint(root, 3) > 0)
+    }
+
+    /** 0x985d f1 与 0x9b48 f6 共用的富成员记录解析（含 profile/user/power/福袋 .21）。 */
+    private fun parseRichFriendItem(it: Msg): PkItem? {
+        val profile = ProtoBuf.sub(it, 1)
+        val user = ProtoBuf.sub(it, 2)
+        val power = ProtoBuf.sub(it, 14)
+        val petId = ProtoBuf.firstString(profile, 8)
+        val oldUin = ProtoBuf.firstVarint(user, 1)
+        val uin = if (oldUin > 0) oldUin.toString() else uinOf(profile, 5)
+        if (petId.isEmpty() || uin.isEmpty() || uin == "0") return null
+        return PkItem(
+            uin, petId, ProtoBuf.firstVarint(power, 3), ProtoBuf.firstVarint(power, 4),
+            if (oldUin > 0) ProtoBuf.firstString(user, 2).ifBlank { ProtoBuf.firstString(profile, 1) } else ProtoBuf.firstString(profile, 1),
+            bagId = bagIdOf(ProtoBuf.firstBytes(it, 21)),
+        )
+    }
+
+    /** 0x9b47_0 宠物群列表一页。 */
+    data class GroupListPage(val items: List<PetGroup>, val cursor: String, val hasMore: Boolean)
+
+    /** 0x9b47_0：f1 重复 `{1:groupCode, 2:groupName, 3:memberCount, 4:petCount, 5:authorized}`，f2 cursor，f3 hasMore。 */
+    fun groupListPage(body: ByteArray): GroupListPage {
+        val root = parse(body)
+        val items = ProtoBuf.repeated(root, 1).mapNotNull { g ->
+            val code = ProtoBuf.firstVarint(g, 1)
+            if (code <= 0L) null
+            else PetGroup(
+                groupCode = code,
+                groupName = ProtoBuf.firstString(g, 2).trim().ifBlank { code.toString() },
+                memberCount = ProtoBuf.firstVarint(g, 3).toInt(),
+                petCount = ProtoBuf.firstVarint(g, 4).toInt(),
+                authorized = ProtoBuf.firstVarint(g, 5) != 0L,
             )
         }
-        return PkPage(items, root[2]?.firstOrNull(), ProtoBuf.firstVarint(root, 3) > 0)
+        return GroupListPage(items, ProtoBuf.firstString(root, 2), ProtoBuf.firstVarint(root, 3) != 0L)
+    }
+
+    /** 0x9b48_0 群成员列表一页。 */
+    data class GroupMembersPage(
+        val groupName: String,
+        val petCount: Int,
+        val items: List<PkItem>,
+        val cursor: String,
+        val hasMore: Boolean,
+    )
+
+    /**
+     * 0x9b48_0：f1 群名、f2 宠物数、f4 游标、f5 hasMore；
+     * 优先解析 f6（富记录，与 0x985d 同构，带战力与 .21 福袋），f6 为空时回落到 f3（精简记录 `{1:user, 2:profile}`）。
+     */
+    fun groupMembersPage(body: ByteArray): GroupMembersPage {
+        val root = parse(body)
+        val rich = ProtoBuf.repeated(root, 6).mapNotNull { parseRichFriendItem(it) }
+        val items = if (rich.isNotEmpty()) rich else ProtoBuf.repeated(root, 3).mapNotNull { m ->
+            val user = ProtoBuf.sub(m, 1)
+            val profile = ProtoBuf.sub(m, 2)
+            val petId = ProtoBuf.firstString(profile, 8)
+            val uin = uinOf(user, 1).ifEmpty { uinOf(profile, 5) }
+            if (petId.isEmpty() || uin.isEmpty() || uin == "0") null
+            else PkItem(
+                uin = uin,
+                petId = petId,
+                powerF3 = 0L,
+                powerF4 = 0L,
+                nick = ProtoBuf.firstString(user, 2).ifBlank { ProtoBuf.firstString(profile, 1) },
+                bagId = "",
+            )
+        }
+        return GroupMembersPage(
+            groupName = ProtoBuf.firstString(root, 1).trim(),
+            petCount = ProtoBuf.firstVarint(root, 2).toInt(),
+            items = items,
+            cursor = ProtoBuf.firstString(root, 4),
+            hasMore = ProtoBuf.firstVarint(root, 5) != 0L,
+        )
     }
 
     /** uin 有时是串（新形态 `.1.5`）有时是 varint：两种都认，只收纯数字。 */
@@ -339,9 +403,42 @@ object Parsers {
         }.distinctBy { it.text }
     }
 
-    /** 0x975f 进度轮询：收全部可读文本当叙事（字段号未定；昵称、流水都在里面）。 */
-    fun storyProgress(storyId: String, body: ByteArray): StoryProgress =
-        StoryProgress(storyId, RichText.narrativeLines(ProtoBuf.strings(body).map { it.second.trim() }.filter { it != storyId }))
+    /** 0x975f 进度轮询：收叙事流水，同时解析 f16（StoreItems -> BagItem）供任务加成道具校验真实持有量与 usable。 */
+    fun storyProgress(storyId: String, body: ByteArray): StoryProgress {
+        val lines = RichText.narrativeLines(ProtoBuf.strings(body).map { it.second.trim() }.filter { it != storyId })
+        val props = storyProps(body)
+        return StoryProgress(storyId, lines, props)
+    }
+
+    /**
+     * 0x975f_1 回包 f16（StoreItems，pet_play.apk Lu5/l0;）：
+     *  - f1 enabled(bool)、f2* BagItem(Lu5/d;)、f3 family(356/357)
+     *  - BagItem: f1 meta(Ln5/b;{f1 itemId, f7 name, f8.f2.f5 quantity}), f2 usable(bool), f3 unusableReason, f4 useLimit, f5 usedCount。
+     */
+    fun storyProps(body: ByteArray): List<io.github.juwanhwang.autoqqpet.pet.StoryProp> {
+        if (body.isEmpty()) return emptyList()
+        val root = parse(body)
+        val out = ArrayList<io.github.juwanhwang.autoqqpet.pet.StoryProp>()
+        for (store in ProtoBuf.repeated(root, 16)) {
+            val fam = ProtoBuf.firstVarint(store, 3)
+            for (bag in ProtoBuf.repeated(store, 2)) {
+                val meta = ProtoBuf.sub(bag, 1)
+                val itemId = ProtoBuf.firstVarint(meta, 1)
+                if (itemId <= 0L) continue
+                val name = ProtoBuf.firstString(meta, 7).trim().ifBlank { "#$itemId" }
+                val qty = ProtoBuf.firstVarint(ProtoBuf.sub(ProtoBuf.sub(meta, 8), 2), 5)
+                val usable = ProtoBuf.firstVarint(bag, 2) != 0L
+                val reason = ProtoBuf.firstVarint(bag, 3).toInt()
+                val limit = ProtoBuf.firstVarint(bag, 4)
+                val used = ProtoBuf.firstVarint(bag, 5)
+                out += io.github.juwanhwang.autoqqpet.pet.StoryProp(
+                    family = fam, itemId = itemId, name = name, quantity = qty,
+                    usable = usable, unusableReason = reason, useLimit = limit, usedCount = used,
+                )
+            }
+        }
+        return out
+    }
 
     /**
      * 0x9d70/0x9d71 金币袋：f11=总额、f12=余额（抓包时 197/192，与“5个福袋共 197 金币，已领1个”对齐）。
@@ -466,8 +563,9 @@ object Parsers {
         if (body.isEmpty()) "" else ProtoBuf.firstString(parse(body), 1).trim()
 
     /**
-     * 0x9bd5 背包（按族）：inner `.1` 重复 `{1:族id, 2:数量, 6:名称, 7:描述}`；
-     * 模块自读拿到的是内层 body，抓包日志里的 `.4.x` 是信封位置，两种都兼容。抓包 2026-11-11。
+     * 0x9bd5 商品/道具清单（fetchMarketGoods，pet_play.apk Ln5/v; TianquanItem）：
+     * inner `.1` 重复 `{1:族id(356/357), 2:itemId(SKU id), 3:{2:{5:真实持有数量}}, 6:名称, 7:描述}`；
+     * 模块自读拿到的是内层 body，抓包日志里的 `.4.x` 是信封位置，两种都兼容。
      */
     fun itemInventory(body: ByteArray): List<ItemStack> {
         val root = parse(body)
@@ -475,8 +573,14 @@ object Parsers {
         val d = if (inner.isNotEmpty()) inner else root
         return ProtoBuf.repeated(d, 1).mapNotNull {
             val fam = ProtoBuf.firstVarint(it, 1)
+            val itemId = ProtoBuf.firstVarint(it, 2)
+            val qty = ProtoBuf.firstVarint(ProtoBuf.sub(ProtoBuf.sub(it, 3), 2), 5)
             if (fam <= 0) null else ItemStack(
-                fam, ProtoBuf.firstVarint(it, 2), ProtoBuf.firstString(it, 6).trim(), ProtoBuf.firstString(it, 7).trim(),
+                family = fam,
+                count = qty,
+                name = ProtoBuf.firstString(it, 6).trim(),
+                desc = ProtoBuf.firstString(it, 7).trim(),
+                itemId = itemId,
             )
         }
     }

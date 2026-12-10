@@ -46,6 +46,7 @@ enum class Group(val title: String) {
     PK("PK"),
     FRIEND_CARE("帮好友照顾"),
     FRIENDS("好友名单"),
+    GROUP_FRIENDS("群友互动"),
     DATA("数据与报告"),
     LOOK("外观"),
     SUPPORT("诊断与反馈"),
@@ -64,6 +65,10 @@ interface SettingsEnv {
     fun navigate(route: Route)
     fun dialog(spec: DialogSpec)
     fun openFriendList(which: String)
+    fun openGroupList() {}
+    fun exportBackup() {}
+    fun importBackup() {}
+    fun checkUpdate() {}
     fun note(text: String)
 }
 
@@ -217,6 +222,17 @@ object SettingsRegistry {
             ),
             default = sd(K.STUDY_BRAKE), action = Backend.SETOPT,
         ),
+        Choice(
+            K.FATIGUE_POLICY.key, Group.PLAN, "满8小时后策略", Glyphs.Moon,
+            options = listOf(
+                Option("normal", "按原调度继续跑", "默认策略：按 25%/10% 折算继续排最优任务"),
+                Option("adv_8h", "转纯冒险（池底休眠）", "满 8 小时不打折刷学工，只刷冒险到金币见底，之后休眠到零点"),
+                Option("rest_8h", "满 8 小时直接休眠", "吃满 8 小时全额窗口后停工休眠到零点，最省电且风控最低"),
+                Option("rest_12h", "满 12 小时休眠", "吃满 100% 与 25% 两档，进入一折前停工休眠到零点"),
+                Option("draw_8h", "转廉价短课抽隐藏职业", "满 8 小时后专刷目标属性最便宜短课高频抽奖（疲劳不降概率）"),
+            ),
+            default = sd(K.FATIGUE_POLICY), action = Backend.SETOPT,
+        ),
         Link(
             "schedule", Group.PLAN, "排班", Glyphs.Calendar, Route.SCHEDULE,
             summary = { env ->
@@ -258,6 +274,13 @@ object SettingsRegistry {
             on = "每趟学习开始后自动用一瓶学习加成道具（高钙奶/咕噜酸奶等，每杯 +1 属性）；每趟限 1 杯，背包里没有就跳过。",
             off = "不自动喝。",
             action = Backend.SETOPT, default = bd(K.STUDY_ITEM_ON),
+        ),
+        Toggle(
+            K.ITEM_FULL_TIER_ONLY.key, Group.PLAN, "仅全额时段用道具", Glyphs.Drop,
+            on = "仅在 0–8 小时全额收益窗口内自动喝加成道具，满 8 小时疲劳打折后省下道具不浪费。",
+            off = "疲劳打折时段也照常喝道具。",
+            action = Backend.SETOPT, default = bd(K.ITEM_FULL_TIER_ONLY),
+            visible = { env -> env.bool(K.WORK_ITEM_ON.key, bd(K.WORK_ITEM_ON)) || env.bool(K.STUDY_ITEM_ON.key, bd(K.STUDY_ITEM_ON)) },
         ),
         NumberSetting(
             K.ENCOURAGE_TIMES.key, Group.PLAN, "学习/打工鼓励次数", Glyphs.Sparkle,
@@ -343,6 +366,12 @@ object SettingsRegistry {
             },
         ),
         Toggle(
+            K.POWER_SAVE_KEEPALIVE_ON.key, Group.KEEPALIVE, "省电保活模式", Glyphs.Pulse,
+            on = "不常驻持有唤醒锁，仅在兜底唤醒与恢复 QQ 时短暂持锁，并降低后台轮询频率以大幅省电。",
+            off = "强保活模式：托管期间持续持有唤醒锁并每 15 秒巡检，耗电较高但最防杀。",
+            action = Backend.SETOPT, default = bd(K.POWER_SAVE_KEEPALIVE_ON),
+        ),
+        Toggle(
             K.SCREEN_PAUSE_ON.key, Group.KEEPALIVE, "息屏时暂停", Glyphs.Bell,
             on = "屏幕熄灭期间不发任何请求：不派新活、不照顾、不轮询，到期的任务也先不结算。",
             off = "息屏也照常跑。",
@@ -378,6 +407,12 @@ object SettingsRegistry {
             action = Backend.SETOPT, step = 30, wrap = true,
             formatValue = { m -> io.github.juwanhwang.autoqqpet.pet.SparkTonight.hhmm(m) },
             visible = { env -> env.bool(K.NIGHT_PAUSE_ON.key, bd(K.NIGHT_PAUSE_ON)) },
+        ),
+        Toggle(
+            K.HUMAN_JITTER_ON.key, Group.KEEPALIVE, "类人随机防风控", Glyphs.Pulse,
+            on = "任务间隔自动叠加随机尾延，夜间暂停起止时刻每天随机漂移 ±12 分钟，消除机械定周期特征。",
+            off = "严格按设定秒数与整点时刻执行。",
+            action = Backend.SETOPT, default = bd(K.HUMAN_JITTER_ON),
         ),
         NumberSetting(
             K.LOG_KEEP_DAYS.key, Group.KEEPALIVE, "日志保留", Glyphs.Calendar,
@@ -708,6 +743,82 @@ object SettingsRegistry {
             },
         ),
 
+        // ── 群友互动（0x9b47_0 / 0x9b48_0，显式选群白名单）──
+        Toggle(
+            K.GROUP_ON.key, Group.GROUP_FRIENDS, "开启群友互动", Glyphs.Users,
+            on = "对已选宠物群的成员启用下方勾选的群友玩法；未选任何群时不会触发。",
+            off = "只对 QQ 好友互动，不触碰群友。",
+            action = Backend.SETOPT, default = bd(K.GROUP_ON),
+        ),
+        Action(
+            "group_select", Group.GROUP_FRIENDS, "选择目标宠物群", Glyphs.Users,
+            summary = { env ->
+                val all = groupsRoster(env)
+                val sel = selectedGroups(env)
+                when {
+                    sel.isEmpty() && all.isEmpty() -> "未选择 · 先点下方刷新宠物群列表"
+                    sel.isEmpty() -> "未选择 · 共 ${all.size} 个宠物群，点此勾选"
+                    else -> "已选 ${sel.size} 个群" + if (all.isNotEmpty()) "（共 ${all.size} 个宠物群）" else ""
+                }
+            },
+            run = { env -> env.openGroupList() },
+            visible = { env -> env.bool(K.GROUP_ON.key, bd(K.GROUP_ON)) },
+        ),
+        Action(
+            "refresh_groups", Group.GROUP_FRIENDS, "刷新宠物群列表", Glyphs.Refresh,
+            summary = { env ->
+                val n = groupsRoster(env).size
+                if (n == 0) "还没有读取过宠物群" else "共 $n 个宠物群"
+            },
+            run = { env ->
+                env.backend.requestGroups()
+                env.note("已向 QQ 要最新宠物群列表")
+            },
+            visible = { env -> env.bool(K.GROUP_ON.key, bd(K.GROUP_ON)) },
+        ),
+        Toggle(
+            K.GROUP_POKE_ON.key, Group.GROUP_FRIENDS, "群友踩踩", Glyphs.Flame,
+            on = "每天给已选群里的群友踩一踩，跳过今日已踩及排除名单，按节奏随机间隔防风控。",
+            off = "不主动踩群友。",
+            action = Backend.SETOPT, default = bd(K.GROUP_POKE_ON),
+            visible = { env -> env.bool(K.GROUP_ON.key, bd(K.GROUP_ON)) },
+        ),
+        NumberSetting(
+            K.GROUP_POKE_MAX.key, Group.GROUP_FRIENDS, "每天最多踩群友", Glyphs.Flame,
+            unit = "次", range = 1..1_000_000, default = id(K.GROUP_POKE_MAX), presets = listOf(10, 30, 50, 100),
+            summary = { n -> "每天最多踩 $n 位群友" },
+            action = Backend.SETOPT, unlimitedValue = -1,
+            visible = { env -> env.bool(K.GROUP_ON.key, bd(K.GROUP_ON)) && env.bool(K.GROUP_POKE_ON.key, bd(K.GROUP_POKE_ON)) },
+        ),
+        Toggle(
+            K.GROUP_PK_ON.key, Group.GROUP_FRIENDS, "群友参与 PK", Glyphs.Target,
+            on = "PK 挑对手时把已选群成员并入候选，仍按战力余量只挑弱对手且共用每日 PK 上限。",
+            off = "PK 只挑 QQ 好友。",
+            action = Backend.SETOPT, default = bd(K.GROUP_PK_ON),
+            visible = { env -> env.bool(K.GROUP_ON.key, bd(K.GROUP_ON)) },
+        ),
+        Toggle(
+            K.GROUP_COINBAG_ON.key, Group.GROUP_FRIENDS, "领群友福袋", Glyphs.Coin,
+            on = "扫福袋时一并检查已选群的群友福袋，共用每日福袋上限及节奏。",
+            off = "只领自己及 QQ 好友的福袋。",
+            action = Backend.SETOPT, default = bd(K.GROUP_COINBAG_ON),
+            visible = { env -> env.bool(K.GROUP_ON.key, bd(K.GROUP_ON)) },
+        ),
+        Toggle(
+            K.GROUP_CARE_ON.key, Group.GROUP_FRIENDS, "替群友照顾", Glyphs.Heart,
+            on = "替好友喂食洗澡及一键照顾时将已选群成员纳入候选，共用照顾阈值及每日上限。",
+            off = "只照顾 QQ 好友。",
+            action = Backend.SETOPT, default = bd(K.GROUP_CARE_ON),
+            visible = { env -> env.bool(K.GROUP_ON.key, bd(K.GROUP_ON)) },
+        ),
+        Toggle(
+            K.GROUP_HIRE_ON.key, Group.GROUP_FRIENDS, "雇佣群友打工", Glyphs.Briefcase,
+            on = "开工雇人时将已选群成员纳入雇佣候选，仍先向服务器问询可否被雇，被拒则跳过。",
+            off = "开工只雇 QQ 好友。",
+            action = Backend.SETOPT, default = bd(K.GROUP_HIRE_ON),
+            visible = { env -> env.bool(K.GROUP_ON.key, bd(K.GROUP_ON)) },
+        ),
+
         // ── 外观 ──
         Choice(
             UiPrefs.KEY_THEME, Group.LOOK, "主题", Glyphs.Contrast,
@@ -732,9 +843,30 @@ object SettingsRegistry {
             "diagnostics", Group.SUPPORT, "运行诊断", Glyphs.Pulse, Route.DIAGNOSTICS,
             summary = { "体检、运行快照、提交反馈" },
         ),
+        Action(
+            "export_backup", Group.SUPPORT, "导出配置与排班", Glyphs.Duplicate,
+            summary = { "将全部设置、自定义排班及名单导出为 JSON 备份文件" },
+            run = { env -> env.exportBackup() },
+        ),
+        Action(
+            "import_backup", Group.SUPPORT, "导入配置与排班", Glyphs.Refresh,
+            summary = { "从 JSON 备份文件一键还原设置、排班与目标群名单" },
+            run = { env -> env.importBackup() },
+        ),
 
         // ── 关于 ──
-        Link("about", Group.ABOUT, "关于 Autoqqpet", Glyphs.Info, Route.ABOUT, summary = { "v${io.github.juwanhwang.autoqqpet.BuildConfig.VERSION_NAME} · 许可协议与隐私" }),
+        Toggle(
+            io.github.juwanhwang.autoqqpet.ui.UpdateChecker.KEY_AUTO_CHECK, Group.ABOUT, "启动时自动检查更新", Glyphs.Refresh,
+            on = "每 6 小时检查一次 GitHub Releases 新版本（仅只读查询，不上传任何数据）。",
+            off = "不自动联网检查，仅手动点“检查新版本”时查询。",
+            default = true, local = true,
+        ),
+        Action(
+            "check_update", Group.ABOUT, "检查新版本", Glyphs.External,
+            summary = { "当前 v${io.github.juwanhwang.autoqqpet.BuildConfig.VERSION_NAME} · 从 De4869/Autoqqpet-Next Releases 获取更新" },
+            run = { env -> env.checkUpdate() },
+        ),
+        Link("about", Group.ABOUT, "关于 Autoqqpet Next", Glyphs.Info, Route.ABOUT, summary = { "v${io.github.juwanhwang.autoqqpet.BuildConfig.VERSION_NAME} · 致谢原作者 Juwan Hwang · 许可协议与隐私" }),
         Link("license", Group.ABOUT, "许可协议", Glyphs.Lock, Route.LICENSE),
     )
 
@@ -961,6 +1093,17 @@ object SettingsRegistry {
             val kv = it.split("⋄")
             if (kv.size < 2 || kv[0].isEmpty()) null else kv[0] to kv[1]
         }.distinctBy { it.first }
+
+    /** 宠物群名册（主存副本）。 */
+    fun groupsRoster(env: SettingsEnv): List<io.github.juwanhwang.autoqqpet.pet.PetGroup> =
+        io.github.juwanhwang.autoqqpet.pet.FriendPolicy.decodeGroups(
+            friends(env).optString(io.github.juwanhwang.autoqqpet.pet.FriendPolicy.KEY_GROUPS_ROSTER),
+        )
+
+    /** 已选目标宠物群号集合（主存副本）。 */
+    fun selectedGroups(env: SettingsEnv): Set<Long> =
+        csv(friends(env).optString(io.github.juwanhwang.autoqqpet.pet.FriendPolicy.KEY_GROUP_LIST))
+            .mapNotNull { it.toLongOrNull() }.filter { it > 0L }.toSet()
 
     /** 火花页入口的摘要：火花名单人数 + 最近一次读到的火花人数。 */
     fun sparkSummary(env: SettingsEnv): String {

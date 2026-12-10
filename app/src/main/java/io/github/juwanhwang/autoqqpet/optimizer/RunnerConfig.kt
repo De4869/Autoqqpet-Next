@@ -93,6 +93,10 @@ data class RunnerConfig(
     val workItemOn: Boolean = false,
     /** 开工后自动用任务加成道具：学习族 356（每趟限 1 杯）。 */
     val studyItemOn: Boolean = false,
+    /** 仅在 0–8h 全额收益窗口内使用任务加成道具，8h 疲劳打折后省下道具。 */
+    val itemFullTierOnly: Boolean = true,
+    /** 通用 8h/12h 疲劳策略：normal / adv_8h / rest_8h / rest_12h / draw_8h。 */
+    val fatiguePolicy: String = FatiguePolicy.MODE_NORMAL,
     /** 火花类：自动摸好友（0x96a6，好友心情 +2），名单口径与火花一致。 */
     val patOn: Boolean = false,
     /** 只摸有火花的好友。 */
@@ -102,6 +106,14 @@ data class RunnerConfig(
     val friendCareFloor: Int = 60,
     val friendOneClickOn: Boolean = false,
     val friendOneClickMaxPerDay: Int = 3,
+    /** 群友互动（0x9b47_0 / 0x9b48_0）：仅对用户明确勾选的宠物群生效。 */
+    val groupOn: Boolean = false,
+    val groupPokeOn: Boolean = true,
+    val groupPokeMaxPerDay: Int = 30,
+    val groupPkOn: Boolean = true,
+    val groupCoinBagOn: Boolean = true,
+    val groupCareOn: Boolean = false,
+    val groupHireOn: Boolean = false,
     val dailyReportOn: Boolean = true,
     /** 两次短冒险之间的最小间隔（秒）。 */
     val taskGapSec: Int = 10,
@@ -114,6 +126,8 @@ data class RunnerConfig(
     /** 夜间暂停时段起止（当天第几分钟，本机时间）：默认 01:30–06:30；开始 > 结束表示跨零点。 */
     val nightPauseStartMin: Int = PauseGate.DEFAULT_START_MIN,
     val nightPauseEndMin: Int = PauseGate.DEFAULT_END_MIN,
+    /** 类人随机防风控：任务间隔随机尾延 + 夜间暂停每日随机漂移。 */
+    val humanJitterOn: Boolean = true,
 ) {
     /** 任务模式原文（mix/work/only/custom）。 */
     val mode: String get() = when { adventureOnly -> "only"; scheduleMode -> "custom"; solverMode -> "auto"; workFirst -> "work"; else -> "mix" }
@@ -147,6 +161,7 @@ data class RunnerConfig(
                 biscuitPrice = K.int(sp, K.BISCUIT_PRICE),
                 soapPrice = K.int(sp, K.SOAP_PRICE),
                 studyBrake = K.string(sp, K.STUDY_BRAKE),
+                fatiguePolicy = K.string(sp, K.FATIGUE_POLICY),
                 workFirst = mode == "work",
                 workCareerType = K.long(sp, K.WORK_CAREER),
                 hireReminder = K.bool(sp, K.HIRE_ALERT_ON),
@@ -170,6 +185,7 @@ data class RunnerConfig(
                 adBackgroundClaimOn = K.bool(sp, K.AD_BACKGROUND_CLAIM_ON),
                 workItemOn = K.bool(sp, K.WORK_ITEM_ON),
                 studyItemOn = K.bool(sp, K.STUDY_ITEM_ON),
+                itemFullTierOnly = K.bool(sp, K.ITEM_FULL_TIER_ONLY),
                 patOn = K.bool(sp, K.PAT_ON),
                 patSparkOnly = K.bool(sp, K.PAT_SPARK_ONLY),
                 friendCareOn = K.bool(sp, K.FRIEND_CARE_ON),
@@ -177,6 +193,13 @@ data class RunnerConfig(
                 friendCareFloor = K.int(sp, K.FRIEND_CARE_FLOOR),
                 friendOneClickOn = K.bool(sp, K.FRIEND_ONECLICK_ON),
                 friendOneClickMaxPerDay = K.int(sp, K.FRIEND_ONECLICK_MAX),
+                groupOn = K.bool(sp, K.GROUP_ON),
+                groupPokeOn = K.bool(sp, K.GROUP_POKE_ON),
+                groupPokeMaxPerDay = K.int(sp, K.GROUP_POKE_MAX),
+                groupPkOn = K.bool(sp, K.GROUP_PK_ON),
+                groupCoinBagOn = K.bool(sp, K.GROUP_COINBAG_ON),
+                groupCareOn = K.bool(sp, K.GROUP_CARE_ON),
+                groupHireOn = K.bool(sp, K.GROUP_HIRE_ON),
                 dailyReportOn = K.bool(sp, K.DAILY_REPORT_ON),
                 mailClaimOn = K.bool(sp, K.MAIL_CLAIM_ON),
                 settleClaimOn = K.bool(sp, K.SETTLE_CLAIM_ON),
@@ -199,6 +222,7 @@ data class RunnerConfig(
                 nightPauseOn = K.bool(sp, K.NIGHT_PAUSE_ON),
                 nightPauseStartMin = K.int(sp, K.NIGHT_PAUSE_START),
                 nightPauseEndMin = K.int(sp, K.NIGHT_PAUSE_END),
+                humanJitterOn = K.bool(sp, K.HUMAN_JITTER_ON),
             )
         }
     }
@@ -208,5 +232,5 @@ data class RunnerConfig(
         "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode 打工方向=${if (workCareerType > 0) "type=$workCareerType" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
             "召回=${if (recallEnabled) recallMode else "关"}${if (recallExternalOn) "+外部" else ""} 雇佣=${if (!autoHireFriend) "关" else if (hireMaxPerDay < 0) "开·不限" else "开≤$hireMaxPerDay 次/天"} PK=${if (pkOn) "≤$pkMaxPerDay/天" else "关"} " +
             "结算明细=$settleViewOn 实收校准=$learnRewardsOn 信箱=${if (mailClaimOn) "领" else if (mailCheckOn) "提醒" else "关"} 签到=$checkinFoodOn 福袋=$coinBagOn SVIP礼包=$svipGiftOn 日记点赞=$diaryLikeOn 每日道具=$dailyItemOn 广告福利=$adGiftOn 结算广告=$adCoinOn 打工道具=$workItemOn 学习道具=$studyItemOn 代照顾=$friendCareOn 一键照顾=$friendOneClickOn " +
-            "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$hiredPollOn 鼓励=${encourageTimes}次/趟"
+            "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 群友=${if (groupOn) "开(踩=$groupPokeOn PK=$groupPkOn 袋=$groupCoinBagOn 照=$groupCareOn 雇=$groupHireOn)" else "关"} 疲劳策略=$fatiguePolicy 随机抖动=$humanJitterOn 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$hiredPollOn 鼓励=${encourageTimes}次/趟"
 }

@@ -26,14 +26,14 @@ android {
     }
 
     defaultConfig {
-        // 对外身份用自有域名反写（LSPosed 模块仓库要求反域名可验证）；
+        // Autoqqpet Next 独立包名（与上游官方包 com.juwanh.autoqqpet 共存）；
         // namespace 仍为代码包名（java_init.list 里的 FQCN 跟它走），两者故意不一致。
-        applicationId "com.juwanh.autoqqpet"
+        applicationId "io.github.de4869.autoqqpet.next"
         minSdk 26
         //noinspection ExpiredTargetSdkVersion
         targetSdk 34
-        versionCode 65
-        versionName "2.2.1"
+        versionCode 66
+        versionName "2.3.0"
         // 界面文案是硬编码中文：只打包中文资源，把 AndroidX 自带的 80+ 语言翻译全部剔出 APK
         resourceConfigurations += ["zh"]
     }

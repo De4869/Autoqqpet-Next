@@ -17,6 +17,38 @@ object FriendCommands {
             val n = runCatching { HostRuntime.friends?.refreshRoster() ?: 0 }.getOrDefault(0)
             c.log("👥 好友名册：$n 人；互动名单=${HostRuntime.policy?.friendList()}（模式=${HostRuntime.policy?.friendListMode()}）")
         },
+        CommandSpec("groups", Lane.CMD, "刷新 QQ 宠物群列表（0x9b47_0）并交主存") { c ->
+            val list = runCatching { HostRuntime.friends?.refreshGroups().orEmpty() }.getOrDefault(emptyList())
+            val sel = HostRuntime.policy?.selectedGroups().orEmpty()
+            c.log("👥 宠物群列表：${list.size} 个（已勾选 ${sel.size} 个）" +
+                list.take(10).joinToString("") { "\n   · ${it.groupName}(${it.groupCode}) 宠物=${it.petCount}" })
+        },
+        CommandSpec("grouplist", Lane.CMD, "目标宠物群白名单 op=set|add|rm --es codes 123,456") { c ->
+            HostRuntime.policy?.let { p ->
+                val incoming = c.str("codes").split(",").mapNotNull { it.trim().toLongOrNull() }.filter { it > 0L }
+                val next = when (c.op) {
+                    "add" -> (p.selectedGroups() + incoming).distinct()
+                    "rm" -> p.selectedGroups().filter { it !in incoming.toSet() }
+                    else -> incoming.distinct()
+                }
+                p.setSelectedGroups(next)
+                c.log("👥 目标宠物群白名单=$next")
+            }
+        },
+        CommandSpec("groupmembers", Lane.CMD, "读取指定群的宠物成员（0x9b48_0）--el code <群号>") { c ->
+            val s = c.service() ?: return@CommandSpec
+            val code = c.intent.getLongExtra("code", c.str("code").toLongOrNull() ?: 0L)
+            if (code <= 0L) { c.log("用法：--el code <群号>"); return@CommandSpec }
+            val members = PetResult.read { s.friend.groupMembers(code) }.getOrNull().orEmpty()
+            val bags = members.count { it.bagId.isNotEmpty() }
+            c.log("👥 群 $code 宠物成员 ${members.size} 人（带福袋 $bags 人）" +
+                members.take(10).joinToString("") { "\n   · ${it.displayName}(${it.uin}) power=${it.power}${if (it.bagId.isNotEmpty()) " bag=${it.bagId}" else ""}" })
+        },
+        CommandSpec("grouppoke", Lane.TICK, "立刻跑一轮群友踩踩") { c ->
+            val f = HostRuntime.friends ?: run { c.log("好友模块未就绪"); return@CommandSpec }
+            val n = f.groupPokeRound(cfgInt(SettingKeys.SPARK_PER_ROUND), cfgInt(SettingKeys.GROUP_POKE_MAX))
+            c.log("👥 本轮群友踩踩 $n 人")
+        },
         CommandSpec("friend", Lane.CMD, "互动名单 op=set|add|rm --es uins a,b --es mode wl|bl") { c ->
             HostRuntime.policy?.let { p ->
                 val next = when (c.op) { "add" -> p.friendList() + c.uins; "rm" -> p.friendList() - c.uins.toSet(); else -> c.uins.toSet() }

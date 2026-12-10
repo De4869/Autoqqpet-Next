@@ -178,6 +178,22 @@ internal fun AttrsCard(attrs: FullSnapshot.Attrs?, exp: FullSnapshot.Exp?, targe
                     }
                     Stat("战力", "${attrs.power}", c.warning, Modifier.weight(1f))
                 }
+                val guide = io.github.juwanhwang.autoqqpet.ui.data.HiddenCareerGuide.evaluate(
+                    attrs.strength, attrs.intel, attrs.charm, target,
+                )
+                if (guide != null) {
+                    Spacer(Modifier.height(Space.md))
+                    val barTint = when {
+                        guide.safeReady -> c.success
+                        guide.drawReady -> c.warning
+                        else -> c.accent
+                    }
+                    Text(guide.summary, style = AevumType.caption, color = if (guide.safeReady) c.success else c.inkMuted)
+                    Spacer(Modifier.height(Space.xs))
+                    Box(Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)).background(c.sunken)) {
+                        Box(Modifier.fillMaxWidth(guide.fraction).height(5.dp).clip(RoundedCornerShape(50)).background(barTint))
+                    }
+                }
             }
             if (exp != null && exp.cap > 0) {
                 if (attrs != null) Spacer(Modifier.height(Space.lg))

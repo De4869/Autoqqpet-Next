@@ -1,0 +1,80 @@
+name: release
+# 推送 v* 标签或手动触发时，自动跑全量单测、编译 Release APK 并发布 GitHub Release（供 App 内自动更新检测）。
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+      - name: SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          P=$(sdkmanager --list 2>/dev/null | grep -oE "platforms;android-37[^ ]*" | sort -u | head -1)
+          [ -n "$P" ] && sdkmanager "$P" || true
+      - name: EULA in sync
+        run: python3 tools/sync_eula.py --check
+      - name: Unit tests
+        run: chmod +x gradlew && ./gradlew --no-daemon testDebugUnitTest
+      - name: Decode signing keystore (if configured in repository secrets)
+        if: ${{ secrets.SIGNING_KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > release.jks
+          printf "storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
+            "$STORE_PASS" "$KEY_ALIAS" "$KEY_PASS" > keystore.properties
+      - name: Assemble release
+        run: ./gradlew --no-daemon assembleRelease
+      - name: Verify recon capability stripped from release
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          DEX=$(mktemp -d)
+          unzip -o -q "$APK" 'classes*.dex' -d "$DEX"
+          HITS=$(cat "$DEX"/classes*.dex | strings -a | grep -E 'KuiklyPacketLogger|DebugCommands' || true)
+          if [ -n "$HITS" ]; then echo "::error::Release APK still contains debug-only recon classes:"; echo "$HITS"; exit 1; fi
+      - name: Prepare release assets
+        run: |
+          VER=$(grep -oP 'versionName "\K[^"]+' app/build.gradle)
+          mkdir -p out
+          cp app/build/outputs/apk/release/*.apk "out/autoqqpet-next-v${VER}-release.apk"
+          (cd out && sha256sum *.apk > SHA256.txt)
+          cat out/SHA256.txt
+      - name: Check existing release assets
+        id: existing
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" --json assets --jq '.assets[].name' 2>/dev/null | grep -q '\.apk$'; then
+            echo "has_apk=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${GITHUB_REF_NAME} already contains a signed APK; skipping overwrite."
+          else
+            echo "has_apk=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && steps.existing.outputs.has_apk != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            out/*.apk
+            out/SHA256.txt

@@ -39,6 +39,11 @@ class AutoqqpetApplication : Application(), XposedServiceHelper.OnServiceListene
     private val settingsMirror = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
         // QQ 侧设置正在写进界面（R8）：不往回合并，防回环
         if (key != null && !Store.applyingFromHost) runCatching { syncKeys(p, setOf(key)) }
+        if (key == io.github.juwanhwang.autoqqpet.store.SettingKeys.POWER_SAVE_KEEPALIVE_ON.key ||
+            key == io.github.juwanhwang.autoqqpet.store.SettingKeys.NOTIFY_OPEN.key
+        ) {
+            runCatching { io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService.refresh(this) }
+        }
     }
 
     /**

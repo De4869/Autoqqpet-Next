@@ -160,6 +160,10 @@ object DebugCommands {
             val s = c.service() ?: return@CommandSpec
             c.log("🍼 " + PetResult.write { s.item.claimDaily() }.describe())
         },
+        CommandSpec("adprobe", Lane.CMD, "只读探测激励视频组件是否动态发现成功（无副作用）") { c ->
+            val s = c.service() ?: return@CommandSpec
+            c.log("🎬 adprobe → ${s.rewardAd.probeSummary()}")
+        },
         CommandSpec("adgift", Lane.CMD, "手动看一次每日广告福利（rewardType 61；写操作）--es background 1 后台领取") { c ->
             val s = c.service() ?: return@CommandSpec
             val petId = runCatching { s.ensurePetId() }.getOrDefault("")

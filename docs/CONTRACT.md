@@ -59,6 +59,8 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `adv_mode` | string | `auto` | 怎么干活：`auto` 最优调度（按 `auto_goal` 算今天的最优安排，每趟重算）/`mix` 学习优先（旧逻辑，疲惫后转冒险）/`work` 打工优先（旧逻辑，疲惫后转冒险）/`only` 只重复冒险/`custom` 自定义排班。新装默认 `auto` | U,Q / R |
 | `auto_goal` | string | `attr` | 最优调度（`adv_mode=auto`）的目标：`gold` 金币优先（冒险先行：当天金币池没见底——只认连续 30 趟无金币的到顶判定——之前先派冒险，见底后转打工）/`points` 工分优先（岗位工分按目录标称计，不取实收学习值——学习值是折后均值、会折两道；另有净亏刹车：按所处疲劳档折算后收入盖不住补给耗费的工不排，收入未知的工不拦）/`attr` 属性优先；工分、属性两挡默认要求最终金币不能比早上少（不够就先回血），属性优先填了 `attr_loss_budget` 时底线按其放宽；这条基线按今日起始金币算，会扣除用户在官方界面手动花掉的金币（模块自家支出如买补给、学费先行解释，剩下的余额跌幅视为非模块支出、等额下调基线），不把手动消费算成模块亏损 | U,Q / R |
 | `study_brake` | string | `no10` | 学习停课线（仅最优调度·属性优先）：学费不打折、收益按疲劳打折。`none` 不设线（打折也上）/`full` 只在全额时段上课/`no10` 进一折时段（学工累计 12 小时后）就停课 | U,Q / R |
+| `fatigue_policy` | string | `normal` | 通用 8h/12h 疲劳策略（对最优调度与学习/工作优先均生效）：`normal` 按原调度继续 / `adv_8h` 满 8h 转纯冒险（池底后休眠到零点）/ `rest_8h` 满 8h 直接休眠到零点 / `rest_12h` 满 12h 休眠到零点 / `draw_8h` 满 8h 转廉价短课抽隐藏职业 | U,Q / R |
+| `item_full_tier_only` | bool | `true` | 仅在当日学工未满 8h（100% 全额收益窗口）时自动使用任务加成道具，8h 疲劳打折后省下道具不浪费 | U,Q / R |
 | `adv_max` | int 0..1000000 | 0 | 每日冒险上限，0=不限（无上界） | U,Q / R |
 | `adv_only_name` | string | `""` | 只冒险（`only`）固定刷哪一个冒险，按名字存；空=自动（每轮选当时最划算的一条）。所选的一时不可做时回退自动。主页选了「只冒险」时可直接切换 | U,Q / R |
 | `adv_weather_recall_on` | bool | true | 天色不对自动召回：模块派出的冒险（自动/只冒险/最优调度/排班）出发满 6.5 秒起查 0x975f 进度，没读到结果（没回包/条目为空）隔 8 秒再查、最多 4 次，条目含「天色不对」就立刻召回重开（召回写失败最多再试 2 次）；派出时没挂上记号的自家冒险由进行中的 tick 接手补查；天气召回的趟与普通结算一样计入连续无金币连段（连续 30 趟无金币判冒险金币到顶、当天停派）；手动/外部故事不查 | U,Q / R |
@@ -111,6 +113,15 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `hired_poll_on` | bool | true | 每 10 分钟拉 0x994a 找“雇佣了”（服务器不推送），用于被雇提醒；关掉后不再定时拉，但自动召回需要确认被雇时仍会现拉一次（确认用途与本开关解耦，2.1.10） | U,Q / R |
 | `feed_push_on` | bool | false | 替好友喂食成功后补发 0x99ef“我喂了你宠物”通知 | U,Q / R |
 | `alarm_clock_on` | bool | false | v2.1：长短唤醒的系统闹钟改用 `setAlarmClock`（Doze 不节流；状态栏有闹钟图标）。关时用 `setExactAndAllowWhileIdle`（QQ 无精确闹钟权限时退 `setAndAllowWhileIdle`） | U,Q / HostRuntime→AlarmScheduler |
+| `keepalive_power_save_on` | bool | `true` | v2.3 省电保活模式：默认开，不常驻持有 `PARTIAL_WAKE_LOCK`，仅在兜底检查/拉活 QQ 时短暂持锁 15 秒并自适应降低巡检频率；关时切回传统强保活 | U,Q / KeepAliveService |
+| `human_jitter_on` | bool | `true` | v2.3 类人随机防风控：任务间隔叠加随机尾延，夜间暂停起止时刻每天按日期稳定随机漂移 ±12 分钟 | U,Q / R |
+| `group_on` | bool | `false` | v2.3 群友互动总开关（显式选群白名单，未选群时不触碰任何群） | U,Q / R |
+| `group_poke_on` | bool | `true` | v2.3 群友踩踩（跳过今日已踩与排除名单，随机延迟节流） | U,Q / R |
+| `group_poke_max` | int -1.. | `30` | v2.3 每日群友踩踩上限（-1=不限） | U,Q / R |
+| `group_pk_on` | bool | `true` | v2.3 群友参与 PK（并入 PK 候选池，共用 `pk_margin` 与每日上限） | U,Q / R |
+| `group_coinbag_on` | bool | `true` | v2.3 领群友福袋（扫 `0x9b48_0` 富记录 `.21` 福袋标记，共用上限） | U,Q / R |
+| `group_care_on` | bool | `false` | v2.3 替群友照顾（并入代喂/代洗/一键照顾候选） | U,Q / R |
+| `group_hire_on` | bool | `false` | v2.3 雇佣群友打工（并入雇佣候选，仍走 `0x9875_1` 可雇校验） | U,Q / R |
 | `screen_pause_on` | bool | false | 息屏时暂停（#11）：屏幕熄灭期间 runner 不发任何包（派活/照顾/轮询/到期结算全延后），屏幕状态读 QQ 进程侧 `PowerManager.isInteractive`；亮屏后按迟到结算/断点恢复续上 | U,Q / R |
 | `notify_open` | string | `qq` | 点通知打开：模块发的全部通知（常驻状态、中断提醒、动手提醒、火花提醒）点击后打开哪个应用；`qq`=QQ（默认，与旧行为相同），`app`=模块主界面；通知正文里的目标名跟着这个值走 | U / KeepAliveService |
 | `night_pause_on` | bool | false | 夜间暂停（#11）：在 `night_pause_start`–`night_pause_end` 时段内同息屏口径全停，时段结束后继续；与 `screen_pause_on` 任一生效即暂停，同时生效取并集 | U,Q / R |

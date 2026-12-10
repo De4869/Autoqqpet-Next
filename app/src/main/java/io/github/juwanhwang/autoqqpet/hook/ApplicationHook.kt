@@ -105,6 +105,7 @@ class ApplicationHook : XposedModule() {
         HostRuntime.installAlerts(ctx)
         rebuildFriends()
         runCatching { HostRuntime.friends?.refreshRoster() ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
+        runCatching { HostRuntime.friends?.refreshGroups()?.size ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 宠物群列表已刷新（$it 个）") }
         HostRuntime.scheduler = AlarmScheduler(ctx, ACTION_TICK)
         HostRuntime.autoEnabled = SettingKeys.bool(settings, SettingKeys.AUTO_ON)
         HostRuntime.rebuildRunner()

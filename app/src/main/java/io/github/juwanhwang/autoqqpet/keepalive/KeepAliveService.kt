@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -14,6 +16,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.R
 import io.github.juwanhwang.autoqqpet.log.PLog
@@ -97,12 +100,67 @@ class KeepAliveService : Service() {
         return (SILENT_RETRY_MS shl shift).coerceAtMost(MAX_SILENT_RETRY_MS)
     }
     private var lastReminder = ""
+    private var refreshRegistered = false
+    private val refreshReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_REFRESH) return
+            updateNotification()
+            rescheduleTicker()
+        }
+    }
     private val ticker = object : Runnable {
         override fun run() {
             updateNotification()
             watchdog()
-            handler.postDelayed(this, 15_000)
+            rescheduleTicker()
         }
+    }
+
+    private fun isPowerSave(): Boolean =
+        SettingKeys.bool(getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE), SettingKeys.POWER_SAVE_KEEPALIVE_ON)
+
+    private fun isAutoOn(): Boolean {
+        val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
+        val auto = sp.getBoolean(ModulePrefs.KEY_AUTO_ON, false) || StatusStore.autoOn
+        StatusStore.autoOn = auto
+        return auto
+    }
+
+    /** 同步常驻 WakeLock 状态：省电模式或未开启托管时不持常驻锁，让手机正常进深度休眠。 */
+    private fun syncWakeLock() {
+        val hold = KeepAlivePowerPolicy.shouldHoldContinuousWakeLock(isPowerSave(), isAutoOn())
+        if (hold) {
+            if (!wakeLock.isHeld) wakeLock.acquire(KeepAlivePowerPolicy.CONTINUOUS_WAKELOCK_MS)
+        } else {
+            if (wakeLock.isHeld) runCatching { wakeLock.release() }
+        }
+    }
+
+    /** 省电模式下仅在执行检查/唤醒动作时短暂持锁，结束后立刻释放。 */
+    private inline fun withBriefWakeLock(block: () -> Unit) {
+        if (!isPowerSave()) {
+            block()
+            return
+        }
+        val acquired = runCatching {
+            if (!wakeLock.isHeld) {
+                wakeLock.acquire(KeepAlivePowerPolicy.BRIEF_WAKELOCK_MS)
+                true
+            } else false
+        }.getOrDefault(false)
+        try {
+            block()
+        } finally {
+            if (acquired && wakeLock.isHeld && !KeepAlivePowerPolicy.shouldHoldContinuousWakeLock(isPowerSave(), isAutoOn())) {
+                runCatching { wakeLock.release() }
+            }
+        }
+    }
+
+    private fun rescheduleTicker() {
+        handler.removeCallbacks(ticker)
+        val delay = KeepAlivePowerPolicy.tickerDelayMs(isPowerSave(), isAutoOn(), loopHealthy())
+        handler.postDelayed(ticker, delay)
     }
 
     override fun onCreate() {
@@ -111,16 +169,27 @@ class KeepAliveService : Service() {
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "autoqqpet:keepalive")
         wakeLock.setReferenceCounted(false)
-        wakeLock.acquire(10 * 60 * 1000L /*10min cap, 循环续期*/)
+        syncWakeLock()
+        runCatching {
+            ContextCompat.registerReceiver(this, refreshReceiver, IntentFilter(ACTION_REFRESH), ContextCompat.RECEIVER_NOT_EXPORTED)
+            refreshRegistered = true
+        }
         startForeground(NOTIF_ID, build("启动中…", false))
         handler.post(ticker)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        wakeLock.let { if (!it.isHeld) it.acquire(10 * 60 * 1000L) }
-        updateNotification()
-        // 模块侧兜底闹钟到点：Doze 下 Handler 可能没走，这里补跑一次看门狗（只会补发 tick，不碰界面）
-        if (intent?.action == ACTION_CHECK) runCatching { watchdog() }
+        syncWakeLock()
+        // 模块侧兜底闹钟到点：Doze 下 Handler 可能没走，短持锁补跑一次看门狗（只补发 tick，不碰界面）
+        if (intent?.action == ACTION_CHECK) {
+            withBriefWakeLock {
+                updateNotification()
+                runCatching { watchdog() }
+            }
+        } else {
+            updateNotification()
+        }
+        rescheduleTicker()
         return START_STICKY
     }
 
@@ -147,6 +216,10 @@ class KeepAliveService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
+        if (refreshRegistered) {
+            runCatching { unregisterReceiver(refreshReceiver) }
+            refreshRegistered = false
+        }
         if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()
     }
@@ -154,7 +227,7 @@ class KeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun updateNotification() {
-        if (!wakeLock.isHeld) wakeLock.acquire(10 * 60 * 1000L)
+        syncWakeLock()
         armOverdueCheck()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ok = loopHealthy()
@@ -307,8 +380,10 @@ class KeepAliveService : Service() {
             if (now - lastSilentWakeAt < silentRetryMs()) return
             lastSilentWakeAt = now
             reviveAttempts++
-            wakeQqSilently()
-            sendBroadcast(Intent(ACTION_CMD).setPackage(QQ).putExtra("action", "auto").putExtra("attr", attr))
+            withBriefWakeLock {
+                wakeQqSilently()
+                sendBroadcast(Intent(ACTION_CMD).setPackage(QQ).putExtra("action", "auto").putExtra("attr", attr))
+            }
             StatusStore.note("看门狗：已静默唤醒 QQ 并补发auto")
             PLog.w(TAG, "🚨 看门狗触发（$why）→ 静默唤进程 + 补发auto（第 $reviveAttempts 次，下次间隔 ${silentRetryMs() / 1000}s）")
             // 静默唤了好几轮仍无心跳：只发通知让用户自己点，绝不抢前台

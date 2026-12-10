@@ -2,6 +2,12 @@ package io.github.juwanhwang.autoqqpet.ui.screens
 
 import io.github.juwanhwang.autoqqpet.ui.theme.animateDpAtLeast
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import io.github.juwanhwang.autoqqpet.store.SettingsBackup
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -34,7 +40,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import io.github.juwanhwang.autoqqpet.ui.UpdateChecker
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,6 +101,7 @@ private sealed class SheetReq {
     data class SelectSheet(val s: Select) : SheetReq()
     data class NumberSheet(val s: NumberSetting) : SheetReq()
     data class Friends(val which: String) : SheetReq()
+    data object Groups : SheetReq()
 }
 
 /**
@@ -106,6 +116,53 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
     var bump by remember { mutableIntStateOf(0) }
     var query by remember { mutableStateOf("") }
     val toast = rememberToast()
+    val scope = rememberCoroutineScope()
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            val json = SettingsBackup.exportJson(context)
+            context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                ?: error("无法写入所选文件")
+        }.onSuccess {
+            toast.show("配置与排班已导出")
+        }.onFailure { e ->
+            toast.show("导出失败：${e.message}")
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val text = runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                ?: error("无法读取所选文件")
+        }.getOrElse { e ->
+            toast.show("读取失败：${e.message}")
+            return@rememberLauncherForActivityResult
+        }
+        val parsed = SettingsBackup.parse(text).getOrElse { e ->
+            toast.show("备份格式无效：${e.message}")
+            return@rememberLauncherForActivityResult
+        }
+        dialog = DialogSpec(
+            title = "导入配置与排班？",
+            message = "解析成功：将恢复 ${parsed.settingCount} 项设置" +
+                (if (parsed.scheduleSteps > 0) "、${parsed.scheduleSteps} 步排班" else "") +
+                (if (parsed.groupCount > 0) "、${parsed.groupCount} 个目标宠物群" else "") +
+                "。\n\n为防误触，导入不会自动开启托管；覆盖当前配置后立即生效。",
+            confirm = "确认恢复",
+            dismiss = "取消",
+            onConfirm = {
+                SettingsBackup.apply(context, live.backend, parsed)
+                bump++
+                toast.show("配置已恢复")
+            },
+        )
+    }
 
     val env = remember(context) {
         object : SettingsEnv {
@@ -119,6 +176,34 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
             override fun openFriendList(which: String) {
                 backend.requestRoster()
                 sheet = SheetReq.Friends(which)
+            }
+            override fun openGroupList() {
+                backend.requestGroups()
+                sheet = SheetReq.Groups
+            }
+            override fun exportBackup() {
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                runCatching { exportLauncher.launch("autoqqpet-backup-$stamp.json") }
+                    .onFailure { toast.show("无法打开系统保存框：${it.message}") }
+            }
+            override fun importBackup() {
+                runCatching { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                    .onFailure { toast.show("无法打开系统文件选择：${it.message}") }
+            }
+            override fun checkUpdate() {
+                toast.show("正在检查更新…")
+                scope.launch {
+                    when (val outcome = UpdateChecker.checkNow(context)) {
+                        is UpdateChecker.Outcome.UpdateAvailable ->
+                            dialog = UpdateChecker.updateDialog(context, outcome.release, allowSkip = false) { dialog = null }
+                        is UpdateChecker.Outcome.UpToDate ->
+                            toast.show("当前已是最新版本（${outcome.latestTag}）")
+                        UpdateChecker.Outcome.NoReleaseYet ->
+                            toast.show("当前为最新构建（尚未发布新版 Release）")
+                        is UpdateChecker.Outcome.Failed ->
+                            toast.show("检查更新失败：${outcome.reason}")
+                    }
+                }
             }
             override fun note(text: String) = toast.show(text)
         }
@@ -265,6 +350,12 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, close: () -> Unit, 
             close()
             env.backend.setList(req.which, chosen, mode)
             note(when (req.which) { "hire" -> "雇佣名单已保存"; else -> "互动名单已保存" })
+            changed()
+        }
+        is SheetReq.Groups -> GroupListSheet(env, onDismiss = { close() }) { codes ->
+            close()
+            env.backend.setGroupList(codes)
+            note(if (codes.isEmpty()) "已清空目标宠物群" else "已保存 ${codes.size} 个目标宠物群")
             changed()
         }
         null -> Unit
@@ -647,6 +738,90 @@ private fun FriendListSheet(env: SettingsEnv, which: String, onDismiss: () -> Un
             Spacer(Modifier.height(Space.xs))
             AevumButton("清空", onClick = { haptics.tick(); chosen = emptySet() }, tone = ButtonTone.GHOST)
         }
+        }
+    }
+}
+
+/** 目标宠物群选择面板：显式白名单，仅勾选的群会参与群友互动。 */
+@Composable
+private fun GroupListSheet(env: SettingsEnv, onDismiss: () -> Unit, onSave: (List<Long>) -> Unit) {
+    val c = Aevum.colors
+    val haptics = rememberHaptics()
+    val groups = remember { SettingsRegistry.groupsRoster(env) }
+    val current = remember { SettingsRegistry.selectedGroups(env) }
+    var chosen by remember { mutableStateOf(current) }
+    var query by remember { mutableStateOf("") }
+    val shown = remember(query, groups) {
+        if (query.isBlank()) groups
+        else groups.filter { it.groupName.contains(query, true) || it.groupCode.toString().contains(query) }
+    }
+    AevumSheet(
+        onDismiss = onDismiss,
+        sheetGesturesEnabled = false,
+        title = "选择目标宠物群",
+        subtitle = "白名单模式：只对勾选群里的宠物成员互动；建议只选宠物互助群，避免打扰日常群。",
+    ) {
+        if (groups.isEmpty()) {
+            Text("还没有宠物群列表。QQ 在运行时，点下方刷新后稍等几秒再打开。", style = AevumType.body, color = c.inkMuted)
+            Spacer(Modifier.height(Space.lg))
+            AevumButton("刷新宠物群列表", onClick = { env.backend.requestGroups(); onDismiss() }, tone = ButtonTone.SECONDARY, glyph = Glyphs.Refresh)
+        } else {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(Radius.md))
+                    .background(c.sunken)
+                    .padding(horizontal = Space.md, vertical = Space.md),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Glyphs.Search, null, tint = c.inkMuted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(Space.sm))
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) Text("搜群名或群号", style = AevumType.body, color = c.inkMuted)
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = AevumType.body.copy(color = c.ink),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics { contentDescription = "搜索宠物群" },
+                    )
+                }
+            }
+            Spacer(Modifier.height(Space.sm))
+            Text("已选 ${chosen.size} / ${groups.size} 个群", style = AevumType.label, color = c.inkMuted, modifier = Modifier.padding(Space.xs))
+            LazyColumn(Modifier.fillMaxWidth().then(if (shown.size >= 6) Modifier.height(380.dp) else Modifier.heightIn(max = 380.dp))) {
+                items(shown, key = { it.groupCode }) { g ->
+                    val on = g.groupCode in chosen
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clip(RoundedCornerShape(Radius.sm))
+                            .toggleable(value = on, role = Role.Checkbox, onValueChange = {
+                                haptics.tick()
+                                chosen = if (it) chosen + g.groupCode else chosen - g.groupCode
+                            })
+                            .padding(horizontal = Space.sm, vertical = Space.sm)
+                            .animateItem(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(g.groupName.ifBlank { g.groupCode.toString() }, style = AevumType.bodyStrong, color = c.ink)
+                            Text("${g.groupCode} · 群宠物 ${g.petCount} 只", style = AevumType.caption, color = c.inkMuted)
+                        }
+                        CheckBoxDot(on)
+                    }
+                }
+            }
+            Spacer(Modifier.height(Space.lg))
+            AevumButton("保存", onClick = { haptics.confirm(); onSave(chosen.toList()) })
+            if (chosen.isNotEmpty()) {
+                Spacer(Modifier.height(Space.xs))
+                AevumButton("清空", onClick = { haptics.tick(); chosen = emptySet() }, tone = ButtonTone.GHOST)
+            }
         }
     }
 }
