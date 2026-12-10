@@ -32,16 +32,19 @@ jobs:
       - name: Unit tests
         run: chmod +x gradlew && ./gradlew --no-daemon testDebugUnitTest
       - name: Decode signing keystore (if configured in repository secrets)
-        if: ${{ secrets.SIGNING_KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > release.jks
-          printf "storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
-            "$STORE_PASS" "$KEY_ALIAS" "$KEY_PASS" > keystore.properties
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > release.jks
+            printf "storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
+              "$STORE_PASS" "$KEY_ALIAS" "$KEY_PASS" > keystore.properties
+          else
+            echo "No signing keystore secret configured; falling back to default signing."
+          fi
       - name: Assemble release
         run: ./gradlew --no-daemon assembleRelease
       - name: Verify recon capability stripped from release
