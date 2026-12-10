@@ -83,7 +83,7 @@ class ApplicationHook : XposedModule() {
         val loader = LoaderProbes.pick(fallback) ?: fallback
         LoaderProbes.classLoaderRef = loader
         buildBridge(loader)
-        runCatching { ActivityTracker.install(this, loader) }.onFailure { PLog.w(TAG, "Activity 跟踪安装失败：${it.message}") }
+        runCatching { ActivityTracker.install(ctx0) }.onFailure { PLog.w(TAG, "Activity 跟踪安装失败：${it.message}") }
         runCatching { ReconHooks.installPacketLogger(this, loader) }.onFailure { PLog.w(TAG, "抓包 hook 安装失败：${it.message}") }
         val ctx = HostRuntime.appContext() ?: run { PLog.w(TAG, "拿不到 Application context"); return }
         val settings = ctx.getSharedPreferences(HostRuntime.SETTINGS, Context.MODE_PRIVATE)

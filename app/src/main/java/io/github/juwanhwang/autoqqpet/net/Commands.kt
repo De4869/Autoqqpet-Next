@@ -193,6 +193,8 @@ object Proto {
     const val CODE_SETTLE_NOT_READY = 135004
     /** 请求 petID 不匹配：服务端换了 petId、本地缓存还是旧的（2.0.1 用户日志实锤：故事类写命令从某刻起持续被此码拒绝、读命令正常）。写路径靠刷新 petId 后重试一次自愈（见 PetSession）。 */
     const val CODE_PET_ID_MISMATCH = 135075
+    /** 服务端外挂/风控限制码（上游 #37 实锤：检测到账号疑似存在外挂行为，暂时无法使用宠物）。命中后立即熔断暂停，禁止继续重试撞墙。 */
+    const val CODE_RISK_RESTRICTED = 135080
     /** 信箱一键领取“暂时还没有可领取的奖励呢”（= 无事可做，不是错误）。 */
     const val CODE_MAIL_NOTHING = 136610
     /** 踩踩“今天已经踩过”一类的重复码（真机 2026-09-24 起一直是它）。 */

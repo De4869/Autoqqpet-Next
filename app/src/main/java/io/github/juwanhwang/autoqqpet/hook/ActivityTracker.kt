@@ -1,18 +1,19 @@
 package io.github.juwanhwang.autoqqpet.hook
 
 import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.os.Bundle
 import io.github.juwanhwang.autoqqpet.log.PLog
-import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
 import java.lang.ref.WeakReference
 
 /**
- * 记录 QQ 进程里最近一个 onResume 的 Activity。
+ * 跟踪 QQ 进程里当前处于前台（onResume 且未 onPause）的 Activity。
  *
- * 为什么要它：激励视频的 `VasAdvSupport` 需要真实 Activity 启动 GDT 播放页，
- * 而自动流程跑在后台线程、没有页面引用。`ActivityThread.mActivities` 在 Android 14
- * 上受 hidden API 限制，反射不一定通，所以直接在 `Activity.onResume` 上留一个弱引用。
- * 只记引用，不改生命周期、不拦截返回值。
+ * v2.3.1 起改用 Android 官方公开接口 [Application.registerActivityLifecycleCallbacks] 替代
+ * 此前对 `android.app.Activity.onResume` 的 Xposed 方法 Hook：
+ *  - 全仓 Release 版实现 **0 个 Xposed Method Hook**，不再改写任何系统基类方法入口；
+ *  - 同时精准区分前后台（onPause 即清空当前前台引用），避免在 QQ 退到后台时强抢屏幕播广告。
  */
 object ActivityTracker {
 
@@ -21,21 +22,38 @@ object ActivityTracker {
     @Volatile private var ref: WeakReference<Activity>? = null
     @Volatile private var installed = false
 
-    fun install(module: XposedModule, loader: ClassLoader) {
+    private val callbacks = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+        override fun onActivityStarted(activity: Activity) = Unit
+        override fun onActivityResumed(activity: Activity) {
+            ref = WeakReference(activity)
+        }
+        override fun onActivityPaused(activity: Activity) {
+            if (ref?.get() === activity) ref = null
+        }
+        override fun onActivityStopped(activity: Activity) {
+            if (ref?.get() === activity) ref = null
+        }
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+        override fun onActivityDestroyed(activity: Activity) {
+            if (ref?.get() === activity) ref = null
+        }
+    }
+
+    fun install(context: Context?) {
         if (installed) return
+        val app = context?.applicationContext as? Application ?: run {
+            PLog.w(TAG, "前台 Activity 跟踪跳过：拿不到 Application 实例")
+            return
+        }
         installed = true
         runCatching {
-            val cls = loader.loadClass("android.app.Activity")
-            val onResume = cls.getDeclaredMethod("onResume")
-            module.hook(onResume)
-                .setId("autoqqpet_activity_resume")
-                .setExceptionMode(XposedInterface.ExceptionMode.DEFAULT)
-                .intercept { chain ->
-                    (chain.thisObject as? Activity)?.let { ref = WeakReference(it) }
-                    chain.proceed()
-                }
-            PLog.i(TAG, "前台 Activity 跟踪已装")
-        }.onFailure { PLog.w(TAG, "前台 Activity 跟踪装不上：${it.javaClass.simpleName}: ${it.message}") }
+            app.registerActivityLifecycleCallbacks(callbacks)
+            PLog.i(TAG, "前台 Activity 跟踪已装（原生 LifecycleCallbacks，零 Hook）")
+        }.onFailure {
+            installed = false
+            PLog.w(TAG, "前台 Activity 跟踪注册失败：${it.javaClass.simpleName}: ${it.message}")
+        }
     }
 
     fun current(): Activity? = ref?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }

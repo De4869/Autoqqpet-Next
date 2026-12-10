@@ -200,7 +200,7 @@ class AdHistorySweeper(
                 refused = refused, failed = failed, skippedDone = skippedDone, pending = pending.size,
                 scanAt = lastScannedAt, current = r.title, stop = "",
             )
-            Thread.sleep(1_000L + Random.nextLong(600L))
+            Thread.sleep(2_500L + Random.nextLong(2_000L))
         }
         saveDone(done)
         savePending(pending)

@@ -84,6 +84,8 @@ class Alerts {
         /** 火花今晚熄灭（在燃但今天没双向互踩）——与 [SPARK] 独立的 id 与通知渠道。 */
         const val SPARK_TONIGHT = "spark_tonight"
         const val HIRED = "hired"
+        /** 命中风控码（如 135080）或检测到 QQ 退出登录后的自动安全暂停提醒。 */
+        const val RISK_PAUSE = "risk_pause"
         const val SRC_MAIL_CLAIM = "mailclaim" // 信箱一键领取的来源标记（不是命令号）
 
         fun key(id: String, incident: String) = "$id|$incident"

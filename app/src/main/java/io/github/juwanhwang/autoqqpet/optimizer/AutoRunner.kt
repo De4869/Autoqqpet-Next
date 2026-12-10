@@ -57,6 +57,46 @@ internal fun startRetryDelayMs(streak: Int): Long = when (streak.coerceAtLeast(1
     else -> 600_000L
 }
 
+/**
+ * 风控与掉线安全熔断（纯逻辑，可单测）。
+ *
+ * - 命中服务端外挂/限制码（如 135080）或明确限制文案 → 立即暂停托管，绝不反复重试撞风控；
+ * - 只有当本进程**曾经观测到有效登录 UIN** 后，连续 [LOGOUT_CONFIRM_TICKS] 次读到空 UIN 才判真掉线，
+ *   避免手机冷启动期间 QQ 账号运行时尚未就绪导致的误停。
+ */
+internal object RiskCircuitBreaker {
+    const val LOGOUT_CONFIRM_TICKS = 2
+
+    fun isRiskRejection(code: Int, message: String): Boolean {
+        if (code == Proto.CODE_RISK_RESTRICTED) return true
+        val m = message.trim()
+        if (m.isEmpty()) return false
+        return m.contains("外挂") || m.contains("暂时无法使用宠物") || m.contains("账号异常")
+    }
+
+    class LogoutTracker(private val confirmTicks: Int = LOGOUT_CONFIRM_TICKS) {
+        private var seenLoggedIn = false
+        private var emptyStreak = 0
+
+        /** @return true = 确认账号由在线变为已退出登录，应立即触发安全暂停。 */
+        fun observe(selfUin: String?): Boolean {
+            val valid = !selfUin.isNullOrBlank() && selfUin != "0"
+            if (valid) {
+                seenLoggedIn = true
+                emptyStreak = 0
+                return false
+            }
+            if (!seenLoggedIn) return false
+            emptyStreak++
+            return emptyStreak >= confirmTicks.coerceAtLeast(1)
+        }
+
+        fun reset() {
+            emptyStreak = 0
+        }
+    }
+}
+
 class AutoRunner(
     private val service: QQPetService,
     private val daily: DailyStore,
@@ -77,11 +117,14 @@ class AutoRunner(
     jobCache: CatalogReader.JobCache = CatalogReader.JobCache.NONE,
     /** 屏幕是否亮着（息屏暂停用；宿主从 QQ 进程侧 PowerManager.isInteractive 读，查不到按亮着算、不误停）。 */
     private val screenInteractive: () -> Boolean = { true },
+    /** 命中风控码或确认 QQ 退出登录时的自动熔断停机回调（宿主关闭 auto_on 并广播状态）。 */
+    private val onSafetyPause: (String) -> Unit = {},
 ) {
 
     /** 同一拒绝码的连续被拒次数：跨 pending 周期保留（清了 pending 也接着数），开工成功或换码才清零。退避按它算。 */
     private var rejectCode = 0
     private var rejectStreak = 0
+    private val logoutTracker = RiskCircuitBreaker.LogoutTracker()
 
     companion object {
         /** 冒险金币到顶的经验门槛：当日出过金币后连续这么多趟无金币判到顶（2026-10-16 全天自然最长连段 15 趟，取两倍）。 */
@@ -243,7 +286,7 @@ class AutoRunner(
             val bad = NetHealth.isBadRound(io.readOk, io.readFail, notReady = r.startsWith("not-ready"))
             if (net.round(bad)) log("📵 连续 ${net.fails} 轮读请求全部没回来，疑似 QQ 会话/网络断了")
             if (io.writeEmpty + io.writeTimeout > 0) log("ℹ️ 本轮写请求空回包 ${io.writeEmpty} 次 / 无回包 ${io.writeTimeout} 次（不计入连不上判定）")
-            if (!armed) { log("⚠️ 本次 tick 未排下次唤醒($r)，兜底 60s 后再走一轮"); arm(60_000, "fallback") }
+            if (!armed && !r.startsWith("safety-paused")) { log("⚠️ 本次 tick 未排下次唤醒($r)，兜底 60s 后再走一轮"); arm(60_000, "fallback") }
             return r
         } finally {
             TICK_LOCK.unlock()
@@ -268,6 +311,13 @@ class AutoRunner(
             return "paused:${pause.text}"
         }
         lastPauseText = ""
+
+        // SAFETY: 若 QQ 由已登录变为退出登录（连续 2 轮无 UIN），立即自动暂停托管，不再空唤醒/发包
+        val uinNow = runCatching { service.selfUin() }.getOrDefault("")
+        if (logoutTracker.observe(uinNow)) {
+            val why = "检测到 QQ 已退出登录，已自动暂停托管；请重新登录 QQ 并确认安全状态后再手动开启"
+            return triggerSafetyPause(why, "logged-out")
+        }
 
         // READY
         val ready = PetResult.read { service.ensurePetId() }
@@ -627,6 +677,16 @@ class AutoRunner(
         val r = service.rewardAd.watchStoryCoin(petId, storyId, config.adBackgroundClaimOn)
         if (r.ok) log("📺 结算广告：已领取（$storyId）")
         else log("📺 结算广告：${r.message}（$storyId）")
+    }
+
+    /** 触发安全熔断：挂高优提醒、置活动文案、停掉后续唤醒并通知宿主关闭 auto_on。 */
+    private fun triggerSafetyPause(reason: String, tag: String): String {
+        armed = true
+        log("🛡️ $reason")
+        view.noteActivity("paused", reason)
+        alerts.set(Alerts.RISK_PAUSE, reason, Alerts.Level.ACTION, incident = "$tag@${System.currentTimeMillis() / 60_000L}")
+        runCatching { onSafetyPause(reason) }
+        return "safety-paused:$tag"
     }
 
     /** 结算明细（1000 回包优先，没有再读 0x9874）→ 今日实收、按档位学习实收金币、实收低于预期判降效。 */
@@ -1065,6 +1125,11 @@ class AutoRunner(
         if (sid.isEmpty() && r is PetResult.Rejected) {
             // 服务器明确拒绝 = 真失败（不是“未确认”）；认领同步作废，免得误领用户随后手动开的同类任务
             daily.clearStartClaim()
+            if (RiskCircuitBreaker.isRiskRejection(r.code, r.message)) {
+                val detail = r.message.take(80).ifBlank { "账号疑似触发风控限制" }
+                val why = "触发安全保护（code=${r.code}：$detail），已自动暂停托管，避免继续重试加重风控"
+                return triggerSafetyPause(why, "risk-${r.code}")
+            }
             rejectStreak = if (r.code == rejectCode) rejectStreak + 1 else 1
             rejectCode = r.code
             if (r.code != io.github.juwanhwang.autoqqpet.net.Commands.CODE_WRONG_SUB &&
@@ -1120,6 +1185,7 @@ class AutoRunner(
         }
         if (shortAdv) pace.noteOk()
         rejectCode = 0; rejectStreak = 0   // 开工成功：被拒退避清零
+        alerts.clear(Alerts.RISK_PAUSE)
         if (hired != null && !inferred) noteHire(hired, outcome.reuse)
         val durMin = ((durFinal + 59) / 60).toInt().coerceAtLeast(1)
         val tag = when (effKind) { Kind.STUDY -> "study"; Kind.WORK -> "work"; else -> "adventure" }

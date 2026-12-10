@@ -293,9 +293,11 @@ class KeepAliveService : Service() {
         }
         // 标题跟着内容走：这个通道既报“疑似被雇佣”，也报“今日疲劳”，不能一律写成被雇佣
         val title = when {
+            text.contains("退出登录") -> "QQ 已退出登录，托管已暂停"
+            text.contains("风控") || text.contains("外挂") || text.contains("安全保护") -> "触发安全保护，托管已自动暂停"
             text.contains("雇佣") -> "疑似被好友雇佣，该去召回了"
             text.contains("疲劳") -> "宠物今天疲劳了"
-            else -> "Autoqqpet 提醒"
+            else -> "Autoqqpet Next 提醒"
         }
         nm.notify(
             REMINDER_NOTIF_ID,

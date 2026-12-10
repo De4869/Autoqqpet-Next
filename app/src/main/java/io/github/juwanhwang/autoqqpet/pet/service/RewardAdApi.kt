@@ -39,6 +39,19 @@ class RewardAdApi(private val loader: ClassLoader) {
         const val TYPE_STORY_COIN = 60
         const val TYPE_GIFT_BUNDLE = 61
         const val DAILY_GIFT_ID = "10002"
+        /** 同一条 story 的结算广告已领过（服务端明确业务拒领）。 */
+        const val REMOTE_ALREADY_CLAIMED = 1000360
+
+        /**
+         * 后台模式收到服务端非 0 remoteCode 时，是否应该回退到前台弹窗播放。
+         * v2.3.1 修复：用户已明确选择后台模式时，服务端返回业务拒领码（如 1000360=已领过）
+         * 绝不应再回退弹出全屏广告（播完依旧被拒、白白抢占屏幕）。纯函数，可单测。
+         */
+        internal fun shouldFallbackToForeground(backgroundMode: Boolean, remoteCode: Int): Boolean {
+            if (!backgroundMode) return false
+            if (remoteCode == 0 || remoteCode == REMOTE_ALREADY_CLAIMED) return false
+            return false
+        }
 
         private const val TAG = "RewardAd"
         private const val BIZ_SRC = "biz_src_kuiklyRewardVideo"
@@ -533,6 +546,15 @@ class RewardAdApi(private val loader: ClassLoader) {
                     val remote = report(m, seq, true, rewardType, rewardItem)
                     val remoteCode = runCatching { JSONObject(remote).optInt("remoteCode", 0) }.getOrDefault(0)
                     if (remoteCode == 0) return AdResult(true, 0, "已领取", remote, true)
+                    if (!shouldFallbackToForeground(backgroundMode = true, remoteCode = remoteCode)) {
+                        val msg = if (remoteCode == REMOTE_ALREADY_CLAIMED) {
+                            "该条奖励已领过（remoteCode=$remoteCode）"
+                        } else {
+                            "服务器未发奖（remoteCode=$remoteCode）"
+                        }
+                        PLog.i(TAG, "后台领取未发奖且不弹窗回退：$msg")
+                        return AdResult(false, -2, msg, remote, true)
+                    }
                     last = "后台领取未通过（remoteCode=$remoteCode），改正常播放"
                     PLog.w(TAG, last)
                     continue
@@ -695,22 +717,10 @@ class RewardAdApi(private val loader: ClassLoader) {
         return msg.ifEmpty { code }.ifEmpty { "未知错误" }
     }
 
-    private fun activity(): Activity? {
-        ActivityTracker.current()?.let { return it }
-        val ctx = HostRuntime.appContext() ?: return null
-        runCatching {
-            ctx.startActivity(
-                Intent()
-                    .setClassName("com.tencent.mobileqq", "com.tencent.mobileqq.activity.SplashActivity")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-        }
-        repeat(40) {
-            Thread.sleep(200L)
-            ActivityTracker.current()?.let { return it }
-        }
-        return ActivityTracker.current()
-    }
+    /**
+     * 仅返回 QQ 当前已处于前台的 Activity，绝不强行 startActivity(SplashActivity) 抢占用户屏幕。
+     */
+    private fun activity(): Activity? = ActivityTracker.current()
 
     private fun runOnMain(block: () -> Unit) {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {

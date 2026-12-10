@@ -145,8 +145,17 @@ object HostRuntime {
             pullSettings = { SideStore.refreshSettings() },
             jobCache = jobCache,
             screenInteractive = { screenOn() },
+            onSafetyPause = ::pauseForSafety,
         )
         PLog.i(TAG, "🎯 当前配置：${cfg.summary()}")
+    }
+
+    /** 安全熔断回调：立即关闭自动托管并落盘，避免重启 QQ 后继续撞风控。 */
+    fun pauseForSafety(reason: String) {
+        autoEnabled = false
+        persist { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
+        logLine("🛡️ 已执行安全自动暂停：$reason")
+        sendStatus("已因安全保护暂停")
     }
 
     /**

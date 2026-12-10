@@ -83,7 +83,7 @@ fun AdSweepScreen(live: LiveState, onBack: () -> Unit) {
                 }
                 Spacer(Modifier.height(Space.sm))
                 Text(
-                    "补领会按正常流程加载并播放广告后再上报；跳过广告播放属于伪造曝光，可能触发账号风控或封禁，请自行评估风险。",
+                    "正常模式仅在 QQ 处于前台时播放广告，不会从后台强抢屏幕；已领过的历史记录会直接跳过不再弹窗。开启「后台领取」属于跳过播放直接上报，存在风控风险，请谨慎评估。",
                     style = AevumType.caption, color = c.inkMuted,
                 )
             }

@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.3.0-2B7DE9" alt="版本 v2.3.0">
+  <img src="https://img.shields.io/badge/Version-v2.3.1-2B7DE9" alt="版本 v2.3.1">
   <img src="https://img.shields.io/badge/Package-io.github.de4869.autoqqpet.next-4B8B3B" alt="独立包名可共存">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84" alt="Android 8.0 以上">
   <img src="https://img.shields.io/badge/LSPosed-模块-009688" alt="LSPosed 模块">
@@ -40,6 +40,12 @@
 ---
 
 ## 更新日志
+
+### v2.3.1
+
+- **Release 零方法 Hook**：`ActivityTracker` 改用 Android 原生 `Application.registerActivityLifecycleCallbacks`，彻底移除对系统 `Activity.onResume` 的 Xposed 方法 Hook。
+- **风控与掉线自动熔断**：命中服务端风控限制码（`135080`）或确认 QQ 退出登录时，立即自动暂停托管并推送高优通知，不再继续重试撞风控。
+- **修复历史广告误弹窗与防抢前台**：后台模式下遇到「已领过」等业务拒领码直接跳过，不再错误回退弹出全屏广告；正常模式亦不再从后台强拉 QQ 抢占屏幕，同时放缓历史补领间隔。
 
 ### v2.3.0（基于原版 v2.2.1 二开首版）
 
