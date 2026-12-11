@@ -3,9 +3,11 @@
 生成 app/src/main/assets/eula.md；`--check` 校验两处一致。改动正文会改变协议指纹，用户需重新同意。
 源代码的许可另见仓库根目录 LICENSE.md（PolyForm Noncommercial License 1.0.0）。
 maintainer:end -->
-# Autoqqpet 用户许可协议
+# Autoqqpet Next 用户许可协议
 
-版本 2.2 · 生效日期 2026 年 11 月 19 日
+版本 2.3 · 生效日期 2026 年 12 月 11 日
+
+> 本软件为社区延续维护版本 **Autoqqpet Next**（维护者 De4869），基于原作者 **Juwan Hwang** 的开源项目 [Autoqqpet](https://github.com/Juwan-Hwang/Autoqqpet) 二次开发，严格延续 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) 非商业许可。
 
 ## 简短说明
 
@@ -18,7 +20,7 @@ maintainer:end -->
 
 ## 1. 授权范围
 
-Juwan Hwang（下称“作者”）授予你一项免费、非独占、不可转让、可撤销的个人许可：你可以在自己拥有或合法使用的设备上，安装并运行本软件的官方发布安装包，用来管理你自己账号下的 QQ 宠物。
+Juwan Hwang（原作者）及社区维护者（下称“作者”）授予你一项免费、非独占、不可转让、可撤销的个人许可：你可以在自己拥有或合法使用的设备上，安装并运行本软件的发布安装包，用来管理你自己账号下的 QQ 宠物。
 
 本协议不转让任何版权或其他知识产权。本软件的源代码按 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) 公开，仅限非商业用途：你对源代码的使用、修改和非商业分发适用该许可；本协议的其余条款适用于你安装和使用本软件本身。
 
@@ -44,10 +46,11 @@ Juwan Hwang（下称“作者”）授予你一项免费、非独占、不可转
 
 ## 4. 隐私
 
-- 本软件**不申请网络权限**，自身不联网：不收集、不上传任何数据，也没有统计、广告、崩溃上报或自动更新。
+- 本软件申请网络权限（`INTERNET`）**仅用于**向 GitHub Releases（`De4869/Autoqqpet-Next`）发起只读查询以检查新版本（可在设置中关闭自动检查）；请求不附带任何用户、设备或 QQ 账号信息。除此以外本软件不收集、不上传任何数据，也没有统计、广告或崩溃上报。
 - 它在你的 QQ 进程内调用 QQ 自带的宠物接口。这些请求由 QQ 发往腾讯的服务器，是本软件工作的唯一方式。
 - 设置、每日进度和日志只保存在本机，只有你主动导出或分享时才会离开设备。
 - 各项权限的用途：
+  - 网络访问（`INTERNET`）：仅用于按需检查 GitHub Releases 新版本（可在设置中关闭），不上传任何个人或设备数据；
   - 通知和前台服务：保持后台运行，并在需要时提醒你；
   - 开机自启：开机后自动恢复运行；
   - 唤醒锁：让定时任务按时执行；
@@ -68,8 +71,8 @@ Juwan Hwang（下称“作者”）授予你一项免费、非独占、不可转
 请只从项目主页的 Releases 下载本软件，并在安装前核对发布页给出的 SHA-256 校验值：
 
 ```
-certutil -hashfile autoqqpet-v<版本号>.apk SHA256   # Windows
-shasum -a 256 autoqqpet-v<版本号>.apk                # macOS / Linux
+certutil -hashfile autoqqpet-next-v<版本号>-release.apk SHA256   # Windows
+shasum -a 256 autoqqpet-next-v<版本号>-release.apk                # macOS / Linux
 ```
 
 校验值不一致，说明安装包可能被篡改，请勿安装。对于修改版或从非官方渠道获取的安装包，作者不提供支持。

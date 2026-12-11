@@ -244,5 +244,20 @@ class FatigueAndQualityTest {
         assertTrue(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.isNewer("v3.0.0", "2.9.9"))
         assertFalse(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.isNewer("v2.3.0", "2.3.0"))
         assertFalse(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.isNewer("v2.2.9", "2.3.0"))
+
+        assertEquals(
+            "v2.3.2",
+            io.github.juwanhwang.autoqqpet.ui.UpdateChecker.parseTagFromRedirect(
+                "https://github.com/De4869/Autoqqpet-Next/releases/tag/v2.3.2?foo=1",
+            ),
+        )
+        assertNull(
+            io.github.juwanhwang.autoqqpet.ui.UpdateChecker.parseTagFromRedirect(
+                "https://github.com/De4869/Autoqqpet-Next/releases",
+            ),
+        )
+        assertFalse(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.shouldMarkChecked(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.Outcome.Failed("timeout")))
+        assertTrue(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.shouldMarkChecked(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.Outcome.UpToDate("v2.3.1")))
+        assertTrue(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.shouldMarkChecked(io.github.juwanhwang.autoqqpet.ui.UpdateChecker.Outcome.NoReleaseYet))
     }
 }

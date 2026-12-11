@@ -64,8 +64,10 @@ internal fun startRetryDelayMs(streak: Int): Long = when (streak.coerceAtLeast(1
  * - 只有当本进程**曾经观测到有效登录 UIN** 后，连续 [LOGOUT_CONFIRM_TICKS] 次读到空 UIN 才判真掉线，
  *   避免手机冷启动期间 QQ 账号运行时尚未就绪导致的误停。
  */
-internal object RiskCircuitBreaker {
+object RiskCircuitBreaker {
     const val LOGOUT_CONFIRM_TICKS = 2
+    /** 冷启动后一直读不到有效 UIN 的兜底确认次数（约 5 分钟），防止 QQ 被踢退登录后重启仍无限空转。 */
+    const val COLD_BOOT_LOGOUT_TICKS = 5
 
     fun isRiskRejection(code: Int, message: String): Boolean {
         if (code == Proto.CODE_RISK_RESTRICTED) return true
@@ -74,11 +76,20 @@ internal object RiskCircuitBreaker {
         return m.contains("外挂") || m.contains("暂时无法使用宠物") || m.contains("账号异常")
     }
 
-    class LogoutTracker(private val confirmTicks: Int = LOGOUT_CONFIRM_TICKS) {
+    fun formatRiskReason(code: Int, message: String): String {
+        val detail = message.trim().take(80).ifBlank { "账号疑似触发风控限制" }
+        return "触发安全保护（code=$code：$detail），已自动暂停托管，避免继续重试加重风控"
+    }
+
+    class LogoutTracker(
+        private val confirmTicks: Int = LOGOUT_CONFIRM_TICKS,
+        private val coldBootConfirmTicks: Int = COLD_BOOT_LOGOUT_TICKS,
+    ) {
         private var seenLoggedIn = false
         private var emptyStreak = 0
 
-        /** @return true = 确认账号由在线变为已退出登录，应立即触发安全暂停。 */
+        /** @return true = 确认账号已退出登录，应立即触发安全暂停。 */
+        @Synchronized
         fun observe(selfUin: String?): Boolean {
             val valid = !selfUin.isNullOrBlank() && selfUin != "0"
             if (valid) {
@@ -86,11 +97,13 @@ internal object RiskCircuitBreaker {
                 emptyStreak = 0
                 return false
             }
-            if (!seenLoggedIn) return false
             emptyStreak++
-            return emptyStreak >= confirmTicks.coerceAtLeast(1)
+            val limit = if (seenLoggedIn) confirmTicks else coldBootConfirmTicks
+            if (limit <= 0) return false
+            return emptyStreak >= limit.coerceAtLeast(1)
         }
 
+        @Synchronized
         fun reset() {
             emptyStreak = 0
         }
@@ -119,14 +132,21 @@ class AutoRunner(
     private val screenInteractive: () -> Boolean = { true },
     /** 命中风控码或确认 QQ 退出登录时的自动熔断停机回调（宿主关闭 auto_on 并广播状态）。 */
     private val onSafetyPause: (String) -> Unit = {},
+    /** 掉线追踪器：默认进程级复用，避免改设置重建 Runner 丢掉登录观测历史；单测可注入独立实例。 */
+    private val logoutTracker: RiskCircuitBreaker.LogoutTracker = PROCESS_LOGOUT_TRACKER,
 ) {
 
     /** 同一拒绝码的连续被拒次数：跨 pending 周期保留（清了 pending 也接着数），开工成功或换码才清零。退避按它算。 */
     private var rejectCode = 0
     private var rejectStreak = 0
-    private val logoutTracker = RiskCircuitBreaker.LogoutTracker()
 
     companion object {
+        /** 进程级掉线追踪器：跨 Runner 重建保留，手动重新开启托管时通过 [resetSafetyState] 清零连续空计数。 */
+        private val PROCESS_LOGOUT_TRACKER = RiskCircuitBreaker.LogoutTracker()
+
+        fun resetSafetyState() {
+            PROCESS_LOGOUT_TRACKER.reset()
+        }
         /** 冒险金币到顶的经验门槛：当日出过金币后连续这么多趟无金币判到顶（2026-10-16 全天自然最长连段 15 趟，取两倍）。 */
         private const val ADV_NOGOLD_STREAK = 30
         /** 照顾单轮最多连续补几次（一颗饼干/一块香皂只 +10，与 CareManager.careUntil 的 MAX_ACTIONS 同口径）。 */
@@ -257,30 +277,51 @@ class AutoRunner(
             log("⏭ 并发 tick：已有一轮在跑，本次丢弃（跑完补一次）")
             return TickStatus.skipped("已有一轮在跑")
         }
+        var riskHit: Pair<Int, String>? = null
+        val prevHook = PetResult.onServerRejected
+        PetResult.onServerRejected = { code, msg ->
+            prevHook?.invoke(code, msg)
+            if (riskHit == null && RiskCircuitBreaker.isRiskRejection(code, msg)) {
+                riskHit = code to msg
+            }
+        }
         try {
             armed = false
             view.lastTickAt = System.currentTimeMillis()
             val io0 = io.github.juwanhwang.autoqqpet.pet.IoStats.snap()
             var netish = false
-            val r = try {
+            val rawResult = try {
                 tickInner()
             } catch (t: Throwable) {
-                netish = NetHealth.looksNet(t.message)
-                view.noteError(t.message ?: t.javaClass.simpleName)
-                if (netish) {
-                    // 读超时：不是“出错”，是“这一下没读到”。部分读成功（会话活着）→ 30s 后再走；整轮都没读到 → 60s
-                    val io = io.github.juwanhwang.autoqqpet.pet.IoStats.snap() - io0
-                    val wait = if (io.readOk > 0) 30_000L else 60_000L
-                    view.noteActivity("waiting", "读超时，${wait / 1000}s 后重试")
-                    log("⏱ 读请求没回来（${t.message?.take(60)}；本轮读成功 ${io.readOk} 次/失败 ${io.readFail} 次），${wait / 1000}s 后重试")
-                    arm(wait, "net-retry")
-                    TickStatus.netRetry(t.message)
+                val se = t as? io.github.juwanhwang.autoqqpet.pet.QQPetBridge.ServerError
+                val caughtRisk = riskHit ?: se?.takeIf { RiskCircuitBreaker.isRiskRejection(it.code, it.detail) }
+                    ?.let { it.code to it.detail }
+                if (caughtRisk != null) {
+                    triggerSafetyPause(RiskCircuitBreaker.formatRiskReason(caughtRisk.first, caughtRisk.second), "risk-${caughtRisk.first}")
                 } else {
-                    view.noteActivity("error", "出错，60s 后重试")
-                    log("⏱ tick 异常(60s后重试): ${t.message}")
-                    arm(60_000, "err")
-                    TickStatus.error(t.message)
+                    netish = NetHealth.looksNet(t.message)
+                    view.noteError(t.message ?: t.javaClass.simpleName)
+                    if (netish) {
+                        // 读超时：不是“出错”，是“这一下没读到”。部分读成功（会话活着）→ 30s 后再走；整轮都没读到 → 60s
+                        val io = io.github.juwanhwang.autoqqpet.pet.IoStats.snap() - io0
+                        val wait = if (io.readOk > 0) 30_000L else 60_000L
+                        view.noteActivity("waiting", "读超时，${wait / 1000}s 后重试")
+                        log("⏱ 读请求没回来（${t.message?.take(60)}；本轮读成功 ${io.readOk} 次/失败 ${io.readFail} 次），${wait / 1000}s 后重试")
+                        arm(wait, "net-retry")
+                        TickStatus.netRetry(t.message)
+                    } else {
+                        view.noteActivity("error", "出错，60s 后重试")
+                        log("⏱ tick 异常(60s后重试): ${t.message}")
+                        arm(60_000, "err")
+                        TickStatus.error(t.message)
+                    }
                 }
+            }
+            val pendingRisk = riskHit
+            val r = if (!rawResult.startsWith("safety-paused") && pendingRisk != null) {
+                triggerSafetyPause(RiskCircuitBreaker.formatRiskReason(pendingRisk.first, pendingRisk.second), "risk-${pendingRisk.first}")
+            } else {
+                rawResult
             }
             val io = io.github.juwanhwang.autoqqpet.pet.IoStats.snap() - io0
             val bad = NetHealth.isBadRound(io.readOk, io.readFail, notReady = r.startsWith("not-ready"))
@@ -289,6 +330,7 @@ class AutoRunner(
             if (!armed && !r.startsWith("safety-paused")) { log("⚠️ 本次 tick 未排下次唤醒($r)，兜底 60s 后再走一轮"); arm(60_000, "fallback") }
             return r
         } finally {
+            PetResult.onServerRejected = prevHook
             TICK_LOCK.unlock()
         }
     }
@@ -322,6 +364,9 @@ class AutoRunner(
         // READY
         val ready = PetResult.read { service.ensurePetId() }
         if (!ready.ok) {
+            if (ready is PetResult.Rejected && RiskCircuitBreaker.isRiskRejection(ready.code, ready.message)) {
+                return triggerSafetyPause(RiskCircuitBreaker.formatRiskReason(ready.code, ready.message), "risk-${ready.code}")
+            }
             log("⚠️ 未就绪(读资料失败): ${ready.describe()}")
             view.noteActivity("not_ready", "等待 QQ 就绪"); arm(60_000, "notready"); return "not-ready"
         }
@@ -679,9 +724,10 @@ class AutoRunner(
         else log("📺 结算广告：${r.message}（$storyId）")
     }
 
-    /** 触发安全熔断：挂高优提醒、置活动文案、停掉后续唤醒并通知宿主关闭 auto_on。 */
+    /** 触发安全熔断：挂高优提醒、置活动文案、取消已排闹钟并通知宿主关闭 auto_on。 */
     private fun triggerSafetyPause(reason: String, tag: String): String {
         armed = true
+        runCatching { scheduler.cancel() }
         log("🛡️ $reason")
         view.noteActivity("paused", reason)
         alerts.set(Alerts.RISK_PAUSE, reason, Alerts.Level.ACTION, incident = "$tag@${System.currentTimeMillis() / 60_000L}")
@@ -1126,9 +1172,7 @@ class AutoRunner(
             // 服务器明确拒绝 = 真失败（不是“未确认”）；认领同步作废，免得误领用户随后手动开的同类任务
             daily.clearStartClaim()
             if (RiskCircuitBreaker.isRiskRejection(r.code, r.message)) {
-                val detail = r.message.take(80).ifBlank { "账号疑似触发风控限制" }
-                val why = "触发安全保护（code=${r.code}：$detail），已自动暂停托管，避免继续重试加重风控"
-                return triggerSafetyPause(why, "risk-${r.code}")
+                return triggerSafetyPause(RiskCircuitBreaker.formatRiskReason(r.code, r.message), "risk-${r.code}")
             }
             rejectStreak = if (r.code == rejectCode) rejectStreak + 1 else 1
             rejectCode = r.code

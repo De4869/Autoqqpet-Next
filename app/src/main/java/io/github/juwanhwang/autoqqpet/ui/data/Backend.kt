@@ -7,6 +7,7 @@ import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.mutableIntStateOf
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService
+import io.github.juwanhwang.autoqqpet.keepalive.StatusStore
 import io.github.juwanhwang.autoqqpet.pet.AdSweepState
 import io.github.juwanhwang.autoqqpet.pet.JobCatalog
 import io.github.juwanhwang.autoqqpet.pet.Schedule
@@ -52,6 +53,9 @@ class Backend(context: Context) {
 
     /** 本页刚写完：不等监听器回调，立刻 +1（监听器只在值真变时回调，这里保证点了就重组）。 */
     private fun touched() { prefsVersion.intValue++ }
+
+    /** 供批量配置导入后一次性通知 Compose 界面刷新。 */
+    fun notifyUiChanged() { touched() }
 
     /** 协议正文在运行期不会变：指纹算一次就够（每秒刷新的快照会反复问）。 */
     private val digest: String by lazy { EulaTerms.digest(ctx) }
@@ -123,6 +127,7 @@ class Backend(context: Context) {
     /** 开启托管：先拉起 QQ（接收器是动态注册的，进程不在收不到），再下发，再起保活。 */
     fun startAuto() = guard {
         prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, true).apply()
+        StatusStore.autoOn = true
         touched()
         runCatching {
             ctx.packageManager.getLaunchIntentForPackage(QQ)
@@ -130,13 +135,16 @@ class Backend(context: Context) {
         }
         send("auto") { putExtra("attr", attr) }
         KeepAliveService.start(ctx)
+        KeepAliveService.refresh(ctx)
     }
 
     fun stopAuto() {
         // 停止永远放行：哪怕协议改版尚未重新确认，也必须能把正在跑的托管关掉
         prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, false).apply()
+        StatusStore.autoOn = false
         touched()
         send("autooff")
+        KeepAliveService.refresh(ctx)
     }
 
     // ── 设置 ─────────────────────────────────────────
@@ -179,6 +187,7 @@ class Backend(context: Context) {
             SETOPT -> setOpt(key, value)
             else -> send(action) { putExtra("op", if (value) "on" else "off") }
         }
+        if (key == SettingKeys.POWER_SAVE_KEEPALIVE_ON.key) KeepAliveService.refresh(ctx)
     }
 
     /** 通用单选：写 prefs + 发 `action op=<值>`；action 为 [SETOPT] 时走通用通道。 */
@@ -190,6 +199,7 @@ class Backend(context: Context) {
             SETOPT -> setOpt(key, value)
             else -> send(action) { putExtra("op", value) }
         }
+        if (key == SettingKeys.NOTIFY_OPEN.key) KeepAliveService.refresh(ctx)
     }
 
     /** 通用整数：写 prefs + 发 `action op=<op> n=<值>`；action 为 [SETOPT] 时走通用通道。 */

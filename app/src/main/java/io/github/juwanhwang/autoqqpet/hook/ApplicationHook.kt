@@ -90,9 +90,10 @@ class ApplicationHook : XposedModule() {
         // 先恢复再建对象：配置与当日进度的主存在模块自有目录（QQ 重装/清数据不会连带丢）；拿不到就用本地值。
         SideStore.install(ctx)
         SideStore.onRestored = {
-            PLog.i(TAG, "🗂 主存回信晚到了：按恢复后的设置重建循环")
+            PLog.i(TAG, "🗂 主存设置已同步到 QQ：按恢复后的设置重建循环")
             SettingKeys.migrate(settings)
             HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("主存恢复")
+            HostRuntime.sendStatus(HostRuntime.lastState)
         }
         if (SideStore.requestRestore(ctx)) PLog.i(TAG, "🗂 已从主存恢复设置")
         SettingKeys.migrate(settings).takeIf { it > 0 }?.let {

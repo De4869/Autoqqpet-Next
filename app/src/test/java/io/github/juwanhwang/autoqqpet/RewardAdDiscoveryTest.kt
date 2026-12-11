@@ -134,4 +134,31 @@ class RewardAdDiscoveryTest {
         val names = RewardAdApi.extractDexClassNames(dex)
         assertEquals(listOf("rx2.i", "com.tencent.Foo"), names)
     }
+
+    @Test
+    fun dexFallbackFilterAndStreamMarkerAvoidsUnrelatedClasses() {
+        val filtered = RewardAdApi.filterDexCandidates(
+            listOf(
+                "com.tencent.mobileqq.unrelated.HeavyInit",
+                "rx2.i",
+                "rx2.i\$Inner",
+                "au2.i",
+                "com.tencent.mobileqq.vas.adv.VasRewardAdHelper",
+                "androidx.core.app.ActivityCompat",
+            ),
+        )
+        assertTrue("rx2.i" in filtered)
+        assertTrue("au2.i" in filtered)
+        assertTrue("com.tencent.mobileqq.vas.adv.VasRewardAdHelper" in filtered)
+        assertTrue("rx2.i\$Inner" !in filtered)
+        assertTrue("com.tencent.mobileqq.unrelated.HeavyInit" !in filtered)
+        assertTrue("androidx.core.app.ActivityCompat" !in filtered)
+
+        val needle = "VasRewardAdHelper".toByteArray(Charsets.UTF_8)
+        // 跨越 64KB 分块边界时也必须能准确匹配
+        val prefix = ByteArray(64 * 1024 - 5) { 'x'.code.toByte() }
+        val payload = prefix + needle + "tail".toByteArray(Charsets.UTF_8)
+        assertTrue(RewardAdApi.streamContainsBytes(payload.inputStream(), needle))
+        assertTrue(!RewardAdApi.streamContainsBytes("no marker here".toByteArray().inputStream(), needle))
+    }
 }

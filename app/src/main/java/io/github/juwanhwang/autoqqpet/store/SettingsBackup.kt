@@ -126,22 +126,34 @@ object SettingsBackup {
         )
     }
 
-    /** 将已校验的备份应用到本地界面 prefs、主存与在线 QQ 进程。 */
+    /**
+     * 将已校验的备份**批量**应用到本地界面 prefs、主存与在线 QQ 进程：
+     *  - 所有设置 + 排班合并为 1 次主存落盘 + 1 次 SharedPreferences 提交 + 1 条 `Store.sendToHost` 广播，
+     *    彻底避免逐项发 50+ 条 `setopt` 广播导致的跨进程风暴与并发反复重建 Runner。
+     */
     fun apply(context: Context, backend: Backend, backup: ParsedBackup) {
-        for ((k, v) in backup.settings) {
-            val d = SettingKeys.def(k) ?: continue
-            when (d.type) {
-                SettingKeys.Type.BOOL -> backend.setToggle(k, v as Boolean, Backend.SETOPT)
-                SettingKeys.Type.INT -> backend.setInt(k, v as Int, Backend.SETOPT, null)
-                SettingKeys.Type.LONG -> if (k == SettingKeys.WORK_CAREER.key) backend.setCareer(v as Long)
-                else {
-                    backend.prefs.edit().putLong(k, v as Long).apply()
-                    backend.setOpt(k, v)
-                }
-                SettingKeys.Type.STRING -> backend.setChoice(k, v as String, Backend.SETOPT)
-            }
+        val batch = LinkedHashMap<String, Any>(backup.settings)
+        backup.schedule?.let { sched ->
+            val encoded = Schedule.encode(backend.withUniqueIds(sched))
+            batch[SettingKeys.SCHEDULE_JSON.key] = encoded
         }
-        backup.schedule?.let { backend.saveSchedule(backend.withUniqueIds(it)) }
+
+        if (batch.isNotEmpty()) {
+            // 1. 先批量合并进主存并盖最新时间戳（后续 prefs 写入触发 settingsMirror 时见同值会自动跳过，不重复写磁盘）
+            Store.mergeSettingsLocal(context, batch)
+            // 2. 单次事务写入界面 prefs
+            val ed = backend.prefs.edit()
+            for ((k, v) in batch) {
+                val d = SettingKeys.def(k) ?: continue
+                SettingKeys.put(ed, d, v)
+            }
+            ed.apply()
+            backend.notifyUiChanged()
+            // 3. 单条签名受保护广播整份推送给 QQ 侧 SideStore，一次性灌回并只重建一次 Runner
+            Store.sendToHost(context, settingsJson = Store.read(context, Store.EXTRACT_SETTINGS), dailyJson = null)
+            io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService.refresh(context)
+        }
+
         if (backup.friendList != null || backup.friendListMode != null) {
             val cur = Store.prefs(context).getString(Store.EXTRACT_FRIENDS, "{}") ?: "{}"
             val obj = runCatching { JSONObject(cur) }.getOrDefault(JSONObject())

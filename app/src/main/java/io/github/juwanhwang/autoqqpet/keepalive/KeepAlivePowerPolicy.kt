@@ -22,6 +22,15 @@ object KeepAlivePowerPolicy {
     const val CONTINUOUS_WAKELOCK_MS = 10 * 60 * 1000L
     const val BRIEF_WAKELOCK_MS = 15_000L
 
+    /**
+     * 解析模块侧当前的托管开关真值：
+     * `autoqqpet_ui` 已写入 `auto_on` 时以 prefs 为准（用户手动停机、QQ 侧安全熔断回写都会写它），
+     * 防止旧逻辑 `prefs || StatusStore.autoOn` 在 QQ 离线时把已关掉的托管卡死在开启态并反复补发 auto；
+     * 仅当 prefs 尚未记录该键时才回退到 [memoryAutoOn]。
+     */
+    fun resolveAutoOn(prefsHasKey: Boolean, prefsValue: Boolean, memoryAutoOn: Boolean): Boolean =
+        if (prefsHasKey) prefsValue else memoryAutoOn
+
     /** 是否应常驻持有 PARTIAL_WAKE_LOCK：仅在关闭省电模式且托管开启时持有。 */
     fun shouldHoldContinuousWakeLock(powerSave: Boolean, autoOn: Boolean): Boolean =
         !powerSave && autoOn

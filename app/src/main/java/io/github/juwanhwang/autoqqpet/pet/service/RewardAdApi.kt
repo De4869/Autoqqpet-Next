@@ -56,6 +56,10 @@ class RewardAdApi(private val loader: ClassLoader) {
         private const val TAG = "RewardAd"
         private const val BIZ_SRC = "biz_src_kuiklyRewardVideo"
         private const val CUSTOM_REWARD_TEXT = "已获得奖励"
+        /** 动态发现失败后的重试冷却，避免冷启动时某组件未就绪导致整个进程生命周期永久不可用。 */
+        private const val META_RETRY_COOLDOWN_MS = 60_000L
+        /** 单 DEX 兜底扫描大小上限（32MB），防止异常文件撑爆宿主堆内存。 */
+        private const val MAX_FALLBACK_DEX_BYTES = 32L * 1024L * 1024L
 
         private const val ANCHOR_API_IMPL = "com.tencent.mobileqq.vas.adv.reward.api.impl.VasRewardAdApiImpl"
         private const val ANCHOR_KUIKLY_MODULE = "com.tencent.mobileqq.vas.adv.kuikly.reward.QQKuiklyRewardVideoModule"
@@ -446,6 +450,67 @@ class RewardAdApi(private val loader: ClassLoader) {
             )
         }
 
+        /**
+         * 从单个含 marker 的 DEX 类表中过滤最可能的 Helper 候选类名（纯函数，可单测）。
+         * 避免对一个 DEX 中成百上千个无关类逐一 `loadClass` 造成卡顿或触发无关静态初始化块。
+         */
+        internal fun filterDexCandidates(classNames: List<String>): List<String> =
+            classNames.asSequence()
+                .filter { !it.contains('$') }
+                .filter { cn ->
+                    val dot = cn.lastIndexOf('.')
+                    if (dot <= 0) {
+                        cn.length <= 2 || cn.contains("RewardAd", ignoreCase = true)
+                    } else {
+                        val pkg = cn.substring(0, dot)
+                        val simple = cn.substring(dot + 1)
+                        val shortObfuscated = !pkg.contains('.') && pkg.length <= 4 && simple.length <= 2
+                        val namedMatch = simple.contains("RewardAd", ignoreCase = true) || simple.contains("VasAdv", ignoreCase = true)
+                        shortObfuscated || namedMatch
+                    }
+                }
+                .sortedBy { it.length }
+                .toList()
+
+        /** 流式检测输入流中是否包含目标字节串，避免为不含 marker 的 DEX 分配整块字节数组。 */
+        internal fun streamContainsBytes(input: java.io.InputStream, needle: ByteArray): Boolean {
+            if (needle.isEmpty()) return true
+            val overlap = (needle.size - 1).coerceAtLeast(0)
+            val buf = ByteArray(64 * 1024 + overlap)
+            var keep = 0
+            while (true) {
+                val n = input.read(buf, keep, buf.size - keep)
+                if (n < 0) return false
+                val total = keep + n
+                if (total >= needle.size && indexOfBytesRange(buf, total, needle) >= 0) return true
+                keep = minOf(total, overlap)
+                if (keep > 0) System.arraycopy(buf, total - keep, buf, 0, keep)
+            }
+        }
+
+        private fun indexOfBytesRange(haystack: ByteArray, length: Int, needle: ByteArray): Int {
+            if (needle.isEmpty() || length < needle.size) return -1
+            val first = needle[0]
+            val max = length - needle.size
+            var i = 0
+            while (i <= max) {
+                if (haystack[i] != first) {
+                    while (++i <= max && haystack[i] != first) {}
+                }
+                if (i <= max) {
+                    var j = i + 1
+                    val end = j + needle.size - 1
+                    var k = 1
+                    while (j < end && haystack[j] == needle[k]) {
+                        j++; k++
+                    }
+                    if (j == end) return i
+                }
+                i++
+            }
+            return -1
+        }
+
         private fun scanApkForHelper(
             loader: ClassLoader,
             apkPath: String,
@@ -458,12 +523,12 @@ class RewardAdApi(private val loader: ClassLoader) {
                     val entry = entries.nextElement()
                     val name = entry.name
                     if (!name.startsWith("classes") || !name.endsWith(".dex") || name.contains('/')) continue
+                    if (entry.size > MAX_FALLBACK_DEX_BYTES) continue
+                    val hasMarker = zip.getInputStream(entry).use { streamContainsBytes(it, needle) }
+                    if (!hasMarker) continue
                     val bytes = zip.getInputStream(entry).use { it.readBytes() }
-                    if (indexOfBytes(bytes, needle) < 0) continue
-                    val classNames = extractDexClassNames(bytes)
-                    // 优先查短混淆名（无 $ 且包深 ≤ 1），命中极快
-                    val sorted = classNames.filter { !it.contains('$') }.sortedBy { it.length }
-                    for (cn in sorted) {
+                    val candidates = filterDexCandidates(extractDexClassNames(bytes))
+                    for (cn in candidates) {
                         val cls = runCatching { loader.loadClass(cn) }.getOrNull() ?: continue
                         tryBind(cls)?.let { return@use it }
                     }
@@ -510,21 +575,31 @@ class RewardAdApi(private val loader: ClassLoader) {
                 "params=${loadParams.name}/${reportParams.name} cb=${callbackClass.name} showCb=${showCallbackClass.name}"
     }
 
-    private val meta: Meta? by lazy {
+    @Volatile private var cachedMeta: Meta? = null
+    @Volatile private var lastMetaFailAt: Long = 0L
+
+    /** 仅缓存成功发现的元数据；若冷启动首次探测失败，冷却 [META_RETRY_COOLDOWN_MS] 后允许重试，避免永久失效。 */
+    @Synchronized
+    private fun resolveMeta(): Meta? {
+        cachedMeta?.let { return it }
+        val now = System.currentTimeMillis()
+        if (lastMetaFailAt > 0L && now - lastMetaFailAt < META_RETRY_COOLDOWN_MS) return null
         val apkPath = runCatching { HostRuntime.appContext()?.applicationInfo?.sourceDir }.getOrNull()
-        runCatching { findMeta(loader, apkPath = apkPath) }
+        val found = runCatching { findMeta(loader, apkPath = apkPath) }
             .onSuccess { PLog.i(TAG, "🎬 广告组件动态发现成功：${it.describe()}") }
-            .onFailure { PLog.w(TAG, "广告组件不可用（QQ 版本可能已变）：${it.javaClass.simpleName}: ${it.message}") }
+            .onFailure { PLog.w(TAG, "广告组件不可用（QQ 版本可能已变或尚未就绪）：${it.javaClass.simpleName}: ${it.message}") }
             .getOrNull()
+        if (found != null) cachedMeta = found else lastMetaFailAt = now
+        return found
     }
 
     /** 供诊断/调试查看广告组件是否发现成功及具体绑定到的宿主类。 */
-    fun probeSummary(): String = meta?.describe() ?: "不可用（未发现 VasRewardAdHelper）"
+    fun probeSummary(): String = resolveMeta()?.describe() ?: "不可用（未发现 VasRewardAdHelper）"
 
     /**
      * 领取一次广告奖励。成功 = 服务器 remoteCode=0。任何失败都收成 [AdResult]，不抛给自动流程。
      *
-     * [background]=true 时在后台完成领取；服务端拒绝时回退到正常流程。
+     * [background]=true 时在后台完成领取；服务端返回业务拒领码（如已领过 1000360）时绝不回退弹窗。
      */
     @Synchronized
     fun watch(
@@ -533,14 +608,12 @@ class RewardAdApi(private val loader: ClassLoader) {
         timeoutMs: Long = 180_000L,
         background: Boolean = false,
     ): AdResult {
-        val m = meta ?: return AdResult(false, -1, "广告组件不可用（QQ 版本可能已变）")
+        val m = resolveMeta() ?: return AdResult(false, -1, "广告组件不可用（QQ 版本可能已变）")
         var last = ""
-        var backgroundLeft = background
         for (attempt in 0 until 2) {
             try {
                 val seq = load(m, rewardType, rewardItem)
-                if (backgroundLeft) {
-                    backgroundLeft = false
+                if (background) {
                     Thread.sleep(900L + Random.nextLong(1_200L))
                     PLog.i(TAG, "后台领取 type=$rewardType seq=$seq")
                     val remote = report(m, seq, true, rewardType, rewardItem)
@@ -555,9 +628,6 @@ class RewardAdApi(private val loader: ClassLoader) {
                         PLog.i(TAG, "后台领取未发奖且不弹窗回退：$msg")
                         return AdResult(false, -2, msg, remote, true)
                     }
-                    last = "后台领取未通过（remoteCode=$remoteCode），改正常播放"
-                    PLog.w(TAG, last)
-                    continue
                 }
                 PLog.i(TAG, "广告已加载 type=$rewardType seq=$seq，开始播放")
                 val shown = show(m, seq, timeoutMs)

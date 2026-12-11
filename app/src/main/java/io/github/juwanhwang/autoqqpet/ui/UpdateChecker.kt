@@ -111,14 +111,67 @@ object UpdateChecker {
             .edit().putLong(KEY_LAST_CHECK_AT, nowMs).apply()
     }
 
-    /** 联网查询 GitHub Releases 最新版本（挂起函数，在 IO 线程执行）。 */
-    suspend fun checkNow(
-        context: Context,
-        currentVersion: String = BuildConfig.VERSION_NAME,
-    ): Outcome = withContext(Dispatchers.IO) {
-        markChecked(context)
+    /** 从 GitHub `/releases/latest` 的 302 Location 响应头解析最新标签（不消耗 GitHub API 限额；纯函数，可单测）。 */
+    internal fun parseTagFromRedirect(location: String?): String? {
+        val loc = location?.trim().orEmpty()
+        val marker = "/releases/tag/"
+        val idx = loc.indexOf(marker)
+        if (idx < 0) return null
+        val tail = loc.substring(idx + marker.length)
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringBefore('/')
+            .trim()
+        return tail.takeIf { it.isNotEmpty() }
+    }
+
+    /** 是否应该把本次检查写入冷却时间戳：仅拿到明确结果时才记，网络超时/断网/限流失败不锁死 6 小时。 */
+    internal fun shouldMarkChecked(outcome: Outcome): Boolean = outcome !is Outcome.Failed
+
+    private sealed class RedirectProbe {
+        data class Tag(val tagName: String, val htmlUrl: String) : RedirectProbe()
+        data object NoReleaseYet : RedirectProbe()
+        data object Unavailable : RedirectProbe()
+    }
+
+    private fun probeLatestRedirect(currentVersion: String): RedirectProbe {
         var conn: HttpURLConnection? = null
-        try {
+        return try {
+            val latestUrl = "${Attribution.RELEASES_URL}/latest"
+            conn = (URL(latestUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "Autoqqpet-Next/$currentVersion")
+            }
+            val code = conn.responseCode
+            val loc = conn.getHeaderField("Location")
+            when {
+                code in 300..399 -> {
+                    val tag = parseTagFromRedirect(loc)
+                    if (tag != null) {
+                        val html = loc?.takeIf { it.startsWith("http") } ?: "${Attribution.RELEASES_URL}/tag/$tag"
+                        RedirectProbe.Tag(tag, html)
+                    } else if (loc?.endsWith("/releases") == true) {
+                        RedirectProbe.NoReleaseYet
+                    } else {
+                        RedirectProbe.Unavailable
+                    }
+                }
+                code == 404 -> RedirectProbe.NoReleaseYet
+                else -> RedirectProbe.Unavailable
+            }
+        } catch (_: Throwable) {
+            RedirectProbe.Unavailable
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun fetchLatestFromApi(currentVersion: String): Outcome {
+        var conn: HttpURLConnection? = null
+        return try {
             conn = (URL(Attribution.RELEASES_API_URL).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 8_000
@@ -127,10 +180,11 @@ object UpdateChecker {
                 setRequestProperty("User-Agent", "Autoqqpet-Next/$currentVersion")
             }
             val code = conn.responseCode
-            if (code == 404) return@withContext Outcome.NoReleaseYet
-            if (code !in 200..299) return@withContext Outcome.Failed("HTTP $code")
+            if (code == 404) return Outcome.NoReleaseYet
+            if (code == 403 || code == 429) return Outcome.Failed("GitHub 接口请求受限（HTTP $code），请稍后再试")
+            if (code !in 200..299) return Outcome.Failed("HTTP $code")
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val rel = parseRelease(body) ?: return@withContext Outcome.Failed("返回格式无法解析")
+            val rel = parseRelease(body) ?: return Outcome.Failed("返回格式无法解析")
             if (isNewer(rel.tagName, currentVersion)) Outcome.UpdateAvailable(rel)
             else Outcome.UpToDate(rel.tagName)
         } catch (t: Throwable) {
@@ -138,6 +192,43 @@ object UpdateChecker {
         } finally {
             conn?.disconnect()
         }
+    }
+
+    /**
+     * 联网查询 GitHub Releases 最新版本（挂起函数，在 IO 线程执行）。
+     *
+     * 1. 先走不占 API 配额的 `/releases/latest` 302 跳转探测（避免蜂窝 NAT 共享 IP 触发 60 次/小时 403 限流）；
+     * 2. 确有新版本时再调 API 拉取更新日志与直链 APK（若 API 限流，则优雅降级为打开 Release 页）；
+     * 3. 仅在拿到明确结果后记录冷却时间，断网/超时失败不会锁死 6 小时。
+     */
+    suspend fun checkNow(
+        context: Context,
+        currentVersion: String = BuildConfig.VERSION_NAME,
+    ): Outcome = withContext(Dispatchers.IO) {
+        val outcome: Outcome = when (val probe = probeLatestRedirect(currentVersion)) {
+            is RedirectProbe.NoReleaseYet -> Outcome.NoReleaseYet
+            is RedirectProbe.Tag -> {
+                if (!isNewer(probe.tagName, currentVersion)) {
+                    Outcome.UpToDate(probe.tagName)
+                } else {
+                    when (val api = fetchLatestFromApi(currentVersion)) {
+                        is Outcome.UpdateAvailable -> api
+                        else -> Outcome.UpdateAvailable(
+                            ReleaseInfo(
+                                tagName = probe.tagName,
+                                title = probe.tagName,
+                                notes = "",
+                                htmlUrl = probe.htmlUrl,
+                                apkUrl = null,
+                            ),
+                        )
+                    }
+                }
+            }
+            RedirectProbe.Unavailable -> fetchLatestFromApi(currentVersion)
+        }
+        if (shouldMarkChecked(outcome)) markChecked(context)
+        outcome
     }
 
     /** 构建「发现新版本」弹窗。 */

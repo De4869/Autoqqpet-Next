@@ -59,6 +59,8 @@ QQ 收主存回信时**回信戳 < 本地戳就整份拒收**（并上交本地�
 | `adv_mode` | string | `auto` | 怎么干活：`auto` 最优调度（按 `auto_goal` 算今天的最优安排，每趟重算）/`mix` 学习优先（旧逻辑，疲惫后转冒险）/`work` 打工优先（旧逻辑，疲惫后转冒险）/`only` 只重复冒险/`custom` 自定义排班。新装默认 `auto` | U,Q / R |
 | `auto_goal` | string | `attr` | 最优调度（`adv_mode=auto`）的目标：`gold` 金币优先（冒险先行：当天金币池没见底——只认连续 30 趟无金币的到顶判定——之前先派冒险，见底后转打工）/`points` 工分优先（岗位工分按目录标称计，不取实收学习值——学习值是折后均值、会折两道；另有净亏刹车：按所处疲劳档折算后收入盖不住补给耗费的工不排，收入未知的工不拦）/`attr` 属性优先；工分、属性两挡默认要求最终金币不能比早上少（不够就先回血），属性优先填了 `attr_loss_budget` 时底线按其放宽；这条基线按今日起始金币算，会扣除用户在官方界面手动花掉的金币（模块自家支出如买补给、学费先行解释，剩下的余额跌幅视为非模块支出、等额下调基线），不把手动消费算成模块亏损 | U,Q / R |
 | `study_brake` | string | `no10` | 学习停课线（仅最优调度·属性优先）：学费不打折、收益按疲劳打折。`none` 不设线（打折也上）/`full` 只在全额时段上课/`no10` 进一折时段（学工累计 12 小时后）就停课 | U,Q / R |
+| `fatigue_policy` | string | `normal` | v2.3 通用 8h/12h 疲劳策略（不干涉排班与只冒险）：`normal` 正常折算 / `adv_8h` 满 8h 转冒险池满即歇 / `rest_8h` 满 8h 休眠至零点 / `rest_12h` 满 12h 休眠至零点 / `draw_8h` 满 8h 刷廉价短课抽隐藏职业 | U,Q / R |
+| `item_full_tier_only` | bool | `true` | v2.3 仅全额时段用道具：默认开，学工满 8h 进打折档后自动省下学习/打工加成道具 | U,Q / R |
 | `fatigue_policy` | string | `normal` | 通用 8h/12h 疲劳策略（对最优调度与学习/工作优先均生效）：`normal` 按原调度继续 / `adv_8h` 满 8h 转纯冒险（池底后休眠到零点）/ `rest_8h` 满 8h 直接休眠到零点 / `rest_12h` 满 12h 休眠到零点 / `draw_8h` 满 8h 转廉价短课抽隐藏职业 | U,Q / R |
 | `item_full_tier_only` | bool | `true` | 仅在当日学工未满 8h（100% 全额收益窗口）时自动使用任务加成道具，8h 疲劳打折后省下道具不浪费 | U,Q / R |
 | `adv_max` | int 0..1000000 | 0 | 每日冒险上限，0=不限（无上界） | U,Q / R |
@@ -147,6 +149,7 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
 | `adventure_catalog` / `_at` | string / long | JobCatalogReceiver | 冒险目录（`JobCatalog.decodeAdventures`） |
 | `ui_theme_accent` | string | 界面 | 主题色：`ocean`(v2.1 起默认 海蓝；一次性把仍停在旧默认 `teal` 的切到 `ocean`，标记 `ui_ocean_default_v21`)/`teal`(青碧)/`pine`/`amber`/`coral`/`graphite`；旧 `ui_dynamic_color`（跟随壁纸取色）已删除，启动时移除 |
 | `alert_dismissed` | string set | 主页提醒条 | 本地已划掉的提醒 `id|incident`（旧文本提醒 `legacy|hash`），QQ 确认前先藏起来；最多 60 条 |
+| `ui_auto_update_check` / `ui_last_update_check_at` / `ui_skip_update_tag` | bool / long / string | 界面 / `UpdateChecker` | v2.3 GitHub Releases 自动检查更新开关、上次成功检查时刻、已忽略版本标签 |
 | 主题模式、减少动效、协议指纹等 | — | 界面 | 界面自管 |
 
 主存 `autoqqpet_store` 另有：`daily_json`（当日进度镜像，含 `report_last`）、`friends_json`、`diag_json`/`diag_at`（诊断快照，界面只读）。
@@ -154,14 +157,15 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
 `friends_json` 键（2.1.10 起名单统一为「一份名单 + 模式」：`wl`=白名单只认名单内、`bl`=黑名单排除名单内，名单为空两种模式都不限）：`friend_list`+`friend_list_mode`（互动名单，csv；旧 `whitelist`/`blacklist` 双名单在 QQ 进程启动时迁移合并：白名单非空 → 白名单模式、名单 = 白名单 − 黑名单；为空 → 黑名单模式、名单 = 原黑名单；旧键删除）、`hire_list`+`hire_list_mode`（雇佣名单，csv，默认 `wl`：非空时只在名单内挑，全不可雇则本轮不雇；`bl` 时排除名单内）、`roster`=`uin⋄昵称~…`、`auto:<uin>`、`last.pk.*`、
 **火花**：`spark_bl`（csv，火花名单）+`spark_list_mode`（默认 `bl`；**`spark_wl` 已废弃**，`spark_schema=2` 迁移时删除）、`spark_poked`=`<本地日号>;uin;uin…`（今日已踩）、
 `spark_skip`（今天被拒的）、`spark_last`（每人最近一次踩的日号，排序用）、`spark_backoff`（风控退避）、`roster_at`、
-`sparks`=`uin⋄昵名⋄阶段(1点亮/2待重燃/3未点亮)⋄天数⋄已断天数(-1未知)⋄今日已互踩(0/1)~…`、`sparks_at`（**字符串**毫秒）。
-界面写名单：`Store.mergeFriendsLocal` 先写副本，再发 `friend`/`hire`/`spark` 命令给 QQ（带 `mode` 时连模式一起写）。
+`sparks`=`uin⋄昵名⋄阶段(1点亮/2待重燃/3未点亮)⋄天数⋄已断天数(-1未知)⋄今日已互踩(0/1)~…`、`sparks_at`（**字符串**毫秒）、
+**宠物群**：`group_list`（已勾选目标群号 csv，白名单，纳入 `Store.FRIENDS_USER_KEYS` 新鲜度保护）、`groups_roster` / `groups_at`（群名册）、`group_poked` / `group_skip`（今日群踩记录）。
+界面写名单：`Store.mergeFriendsLocal` 先写副本，再发 `friend`/`hire`/`spark`/`grouplist` 命令给 QQ（带 `mode` 时连模式一起写）。
 
 ---
 
 ## 2. 状态心跳广播（QQ → 模块 App）
 
-`action = io.github.juwanhwang.autoqqpet.STATUS`，`setPackage(com.juwanh.autoqqpet)`。
+`action = io.github.juwanhwang.autoqqpet.STATUS`，`setPackage(BuildConfig.APPLICATION_ID)`（Autoqqpet Next 为 `io.github.de4869.autoqqpet.next`）。
 时机：每轮 tick 结束一帧；auto 开着时每 60s 一帧心跳；命令 `snapshot`/`refresh`/`setopt` 后各一帧。
 清单里的 `StatusReceiver` 收；界面进程也可以动态注册同 action 的 receiver（显式包广播会同时送达），或监听 `status_snapshot` prefs。
 
@@ -248,6 +252,7 @@ schema 4：每日上限统一 -1=不限，旧值 0（=一次都不做）→ 关�
 | `fee` | action | 学费不够（排班） | 去设置 · 金币与雇佣 |
 | `pay_tired` | info | 今日学工降效 | 知道了 |
 | `mail` | info | 一键领取说有东西但自动领不了（src=`mailclaim`；无 src 的旧提醒界面丢弃） | 去 QQ 领 + 知道了 |
+| `risk_pause` | action | 命中风控限制码（如 135080）或检测到 QQ 退出登录，已自动熔断停机 | 去 QQ 查看 + 知道了 |
 | `spark` / `spark_tonight` | info | 火花快清零 / 今晚会熄 | 去火花页 |
 | 其它（`manual`、`hired`…） | — | — | 去诊断 |
 

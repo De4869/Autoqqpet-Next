@@ -19,6 +19,7 @@ object AlertActions {
     /** 快照 `alerts[].id` → 按钮（第一个是主按钮）。 */
     fun forId(id: String): List<Btn> = when (id) {
         "mail" -> listOf(Btn("去 QQ 领", Act.OPEN_QQ), Btn("知道了", Act.DISMISS))
+        "risk_pause" -> listOf(Btn("去 QQ 查看", Act.OPEN_QQ), Btn("知道了", Act.DISMISS))
         "recall" -> listOf(Btn("立即召回", Act.RECALL))
         "care_blocked", "idle" -> listOf(settings(Group.CARE))
         "fee" -> listOf(settings(Group.MONEY))

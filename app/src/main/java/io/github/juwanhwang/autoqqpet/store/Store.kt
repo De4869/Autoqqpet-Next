@@ -305,7 +305,7 @@ object Store {
     const val FRIENDS_LOCAL_AT = "friends_local_at"
 
     /** 用户在界面里亲手定的名单键：新鲜度只认本地编辑，不许被旧回信盖掉。 */
-    private val FRIENDS_USER_KEYS = listOf("friend_list", "friend_list_mode", "hire_list", "hire_list_mode", "spark_bl", "spark_list_mode", "blacklist", "whitelist")
+    private val FRIENDS_USER_KEYS = listOf("friend_list", "friend_list_mode", "hire_list", "hire_list_mode", "spark_bl", "spark_list_mode", "group_list", "blacklist", "whitelist")
 
     fun mergeFriendsLocal(context: Context, delta: Map<String, Any?>) {
         val usable = delta.filterValues { it != null }

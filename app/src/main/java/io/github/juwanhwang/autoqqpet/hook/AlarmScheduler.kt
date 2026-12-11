@@ -124,4 +124,14 @@ class AlarmScheduler(private val context: Context, private val actionCmd: String
 
     override fun scheduleAfter(delayMillis: Long, tag: String) =
         scheduleAt(System.currentTimeMillis() + delayMillis, tag)
+
+    @Synchronized
+    override fun cancel() {
+        val g = ++generation
+        handler.removeCallbacksAndMessages(null)
+        runCatching { am.cancel(pi(g)) }
+        nextWakeAt = 0L
+        lastAlarmKind = "none"
+        PLog.d(TAG, "已取消后续 tick 排程（gen=$g）")
+    }
 }

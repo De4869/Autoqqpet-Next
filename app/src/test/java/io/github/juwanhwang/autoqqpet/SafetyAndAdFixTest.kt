@@ -53,4 +53,34 @@ class SafetyAndAdFixTest {
         assertFalse(tracker.observe(""))
         assertTrue(tracker.observe(null))
     }
+
+    @Test
+    fun `logout tracker eventually trips if QQ stays logged out from cold boot`() {
+        val tracker = RiskCircuitBreaker.LogoutTracker(confirmTicks = 2, coldBootConfirmTicks = 5)
+        repeat(4) { assertFalse(tracker.observe("")) }
+        assertTrue(tracker.observe(""))
+        tracker.reset()
+        assertFalse(tracker.observe(""))
+    }
+
+    @Test
+    fun `pet result global rejection hook captures full-chain risk codes`() {
+        val seen = ArrayList<Pair<Int, String>>()
+        val prev = io.github.juwanhwang.autoqqpet.pet.PetResult.onServerRejected
+        io.github.juwanhwang.autoqqpet.pet.PetResult.onServerRejected = { c, m -> seen += c to m }
+        try {
+            val r1 = io.github.juwanhwang.autoqqpet.pet.PetResult.read<Unit> {
+                throw io.github.juwanhwang.autoqqpet.pet.QQPetBridge.ServerError(Proto.CODE_RISK_RESTRICTED, "外挂限制")
+            }
+            val r2 = io.github.juwanhwang.autoqqpet.pet.PetResult.write<Unit> {
+                throw io.github.juwanhwang.autoqqpet.pet.QQPetBridge.ServerError(135052, "宠物忙")
+            }
+            assertTrue(r1 is io.github.juwanhwang.autoqqpet.pet.PetResult.Rejected)
+            assertTrue(r2 is io.github.juwanhwang.autoqqpet.pet.PetResult.Rejected)
+            assertTrue(seen.any { (c, m) -> RiskCircuitBreaker.isRiskRejection(c, m) })
+            assertTrue(seen.size == 2)
+        } finally {
+            io.github.juwanhwang.autoqqpet.pet.PetResult.onServerRejected = prev
+        }
+    }
 }

@@ -12,6 +12,8 @@ class AlertActionsTest {
     @Test fun perAlertActions() {
         assertEquals(listOf(Act.OPEN_QQ, Act.DISMISS), AlertActions.forId("mail").map { it.act })
         assertEquals(listOf("去 QQ 领", "知道了"), AlertActions.forId("mail").map { it.label })
+        assertEquals(listOf(Act.OPEN_QQ, Act.DISMISS), AlertActions.forId("risk_pause").map { it.act })
+        assertEquals(listOf("去 QQ 查看", "知道了"), AlertActions.forId("risk_pause").map { it.label })
         assertEquals(listOf(Act.RECALL), AlertActions.forId("recall").map { it.act })
         assertEquals(Group.CARE, AlertActions.forId("care_blocked").single().group)
         assertEquals(Group.CARE, AlertActions.forId("idle").single().group)

@@ -41,7 +41,8 @@ def main() -> int:
         print("不一致：请运行 python tools/sync_eula.py 重新生成 assets/eula.md")
         return 2
     DST.parent.mkdir(parents=True, exist_ok=True)
-    DST.write_text(want, encoding="utf-8", newline="\n")
+    with DST.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(want)
     print(f"已同步 EULA.md（去注释）→ {DST.relative_to(ROOT)}  ({len(want)} 字符, sha256 {digest(DST)[:12]})")
     return 0
 

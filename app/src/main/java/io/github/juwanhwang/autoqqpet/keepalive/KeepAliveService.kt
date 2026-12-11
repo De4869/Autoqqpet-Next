@@ -121,7 +121,11 @@ class KeepAliveService : Service() {
 
     private fun isAutoOn(): Boolean {
         val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
-        val auto = sp.getBoolean(ModulePrefs.KEY_AUTO_ON, false) || StatusStore.autoOn
+        val auto = KeepAlivePowerPolicy.resolveAutoOn(
+            prefsHasKey = sp.contains(ModulePrefs.KEY_AUTO_ON),
+            prefsValue = sp.getBoolean(ModulePrefs.KEY_AUTO_ON, false),
+            memoryAutoOn = StatusStore.autoOn,
+        )
         StatusStore.autoOn = auto
         return auto
     }
@@ -201,7 +205,18 @@ class KeepAliveService : Service() {
     private fun armOverdueCheck() {
         val next = StatusStore.nextWakeAt
         val now = System.currentTimeMillis()
-        if (!StatusStore.autoOn || next <= 0L) return
+        if (!isAutoOn() || next <= 0L) {
+            if (lastCheckArmedAt != 0L) {
+                lastCheckArmedAt = 0L
+                runCatching {
+                    val am = getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+                    val pi = PendingIntent.getService(this, 31, Intent(this, KeepAliveService::class.java).setAction(ACTION_CHECK),
+                        PendingIntent.FLAG_UPDATE_CURRENT or pendingFlagImmutable())
+                    am.cancel(pi)
+                }
+            }
+            return
+        }
         val at = maxOf(next + OVERDUE_SEC * 1000L, now + 60_000L)
         if (at == lastCheckArmedAt) return
         lastCheckArmedAt = at
@@ -357,11 +372,8 @@ class KeepAliveService : Service() {
      */
     private fun watchdog() {
         val sp = getSharedPreferences(ModulePrefs.NAME, Context.MODE_PRIVATE)
-        // auto_on 的真值在 QQ 进程自己的数据目录里（autoqqpet_settings），本进程读不到；
-        // 只看 StatusReceiver 每帧镜像回来的这份 + UI 本地记忆。曾在这里读到默认 false，导致看门狗从未触发过。
-        val auto = sp.getBoolean(ModulePrefs.KEY_AUTO_ON, false) || StatusStore.autoOn
-        StatusStore.autoOn = auto
-        if (!auto) return
+        // 统一经 isAutoOn() 解析真值：prefs 已写入时以 prefs 为准，避免关闭托管后被旧 StatusStore.autoOn 顶回开启态。
+        if (!isAutoOn()) return
         if (loopHealthy()) {
             reviveAttempts = 0
             alertRaisedThisIncident = false

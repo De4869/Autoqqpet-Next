@@ -31,10 +31,15 @@ sealed interface PetResult<out T> {
     }
 
     companion object {
+        /** 收到服务端业务拒绝码时的全局观察钩子（供全链路风控熔断监听，不改变 PetResult 返回语义）。 */
+        @Volatile
+        var onServerRejected: ((code: Int, message: String) -> Unit)? = null
+
         /** 包一层读调用：异常按类型归类。 */
         inline fun <T> read(block: () -> T): PetResult<T> = try {
             Ok(block())
         } catch (e: QQPetBridge.ServerError) {
+            onServerRejected?.invoke(e.code, e.detail)
             Rejected(e.code, e.detail)
         } catch (e: Throwable) {
             Transport(e.message ?: e.javaClass.simpleName)
@@ -44,6 +49,7 @@ sealed interface PetResult<out T> {
         inline fun <T> write(block: () -> T): PetResult<T> = try {
             Ok(block())
         } catch (e: QQPetBridge.ServerError) {
+            onServerRejected?.invoke(e.code, e.detail)
             Rejected(e.code, e.detail)
         } catch (e: Throwable) {
             Unverified(e.message ?: e.javaClass.simpleName)

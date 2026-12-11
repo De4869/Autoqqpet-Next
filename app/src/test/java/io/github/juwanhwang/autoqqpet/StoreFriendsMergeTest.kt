@@ -17,11 +17,13 @@ class StoreFriendsMergeTest {
     private val local = """{"whitelist":"","blacklist":"999","roster":"111⋄小明"}"""
 
     @Test fun staleReplyCannotClobberUserLists() {
-        // 回信 __at(100) 比本地编辑(200) 旧：名单键留本地，其余（名册）照收
-        val incoming = """{"whitelist":"111,222","blacklist":"","roster":"111⋄小明~222⋄小红","__at":100}"""
-        val out = JSONObject(Store.mergeFriendsJson(local, incoming, localAt = 200))
+        // 回信 __at(100) 比本地编辑(200) 旧：名单键（含 group_list）留本地，其余（名册）照收
+        val localWithGroup = """{"whitelist":"","blacklist":"999","group_list":"123456","roster":"111⋄小明"}"""
+        val incoming = """{"whitelist":"111,222","blacklist":"","group_list":"999999","roster":"111⋄小明~222⋄小红","__at":100}"""
+        val out = JSONObject(Store.mergeFriendsJson(localWithGroup, incoming, localAt = 200))
         assertEquals("", out.getString("whitelist"))
         assertEquals("999", out.getString("blacklist"))
+        assertEquals("123456", out.getString("group_list"))
         assertEquals("111⋄小明~222⋄小红", out.getString("roster"))
     }
 

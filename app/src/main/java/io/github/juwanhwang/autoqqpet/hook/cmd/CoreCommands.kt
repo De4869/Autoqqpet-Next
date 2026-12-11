@@ -22,6 +22,10 @@ object CoreCommands {
             val attrChanged = attr != null && sp?.getString(SettingKeys.ATTR.key, null) != attr
             HostRuntime.persist { ed -> ed.putBoolean(SettingKeys.AUTO_ON.key, true); if (attr != null) ed.putString(SettingKeys.ATTR.key, attr) }
             HostRuntime.autoEnabled = true
+            if (!wasOn) {
+                io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.resetSafetyState()
+                HostRuntime.alerts.clear(Alerts.RISK_PAUSE)
+            }
             // 已经开着且设置没变（看门狗补发的 auto 多半是这种）就不重建 runner：重建会丢掉进程内节流状态
             if (!wasOn || attrChanged || HostRuntime.runner == null) HostRuntime.rebuildRunner()
             c.log("▶️ 自动模式开启${if (wasOn) "（本来就开着）" else ""}")
@@ -31,6 +35,7 @@ object CoreCommands {
         CommandSpec("autooff", Lane.CMD, "关闭自动托管") { c ->
             HostRuntime.persist { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
             HostRuntime.autoEnabled = false
+            runCatching { HostRuntime.scheduler?.cancel() }
             c.log("⏹ 自动模式关闭"); HostRuntime.sendStatus("已暂停")
         },
         CommandSpec("tick", Lane.CMD, "闹钟驱动的一轮（auto 关着时忽略；带 src=alarm 与代号的才是状态机自己排的）") { c ->

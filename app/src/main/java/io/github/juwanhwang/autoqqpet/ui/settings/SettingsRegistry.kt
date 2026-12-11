@@ -963,7 +963,7 @@ object SettingsRegistry {
         )
     }
 
-    /** 历史广告二级页里的设置（设置页只放入口）。 */
+    /** 历史广告二级页里的设置（与设置页共享同一套 prefs 键）。 */
     val adSweepPage: List<Setting> by lazy {
         listOf(
             NumberSetting(
@@ -971,6 +971,12 @@ object SettingsRegistry {
                 unit = "条", range = 10..2000, default = id(K.AD_SWEEP_MAX), presets = listOf(500, 1000, 2000),
                 summary = { n -> "每次最多扫描 $n 条出门记录，挑其中未领的已完成打工补领" },
                 action = Backend.SETOPT, unlimitedValue = 0,
+            ),
+            Toggle(
+                K.AD_BACKGROUND_CLAIM_ON.key, Group.FREEBIES, "后台领取广告奖励", Glyphs.Sparkle,
+                on = "跳过广告播放直接上报（默认关）。不弹广告页，但属于绕过播放上报，可能触发风控，请自行评估风险。",
+                off = "正常模式：仅在 QQ 位于前台时播放广告，不从后台抢屏幕。",
+                action = Backend.SETOPT, default = bd(K.AD_BACKGROUND_CLAIM_ON),
             ),
         )
     }

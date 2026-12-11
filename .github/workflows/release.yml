@@ -22,6 +22,7 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: "platform-tools"
+      - uses: gradle/actions/setup-gradle@v4
       - name: SDK packages
         run: |
           yes | sdkmanager --licenses >/dev/null || true
@@ -47,8 +48,12 @@ jobs:
           fi
       - name: Assemble release
         run: ./gradlew --no-daemon assembleRelease
-      - name: Verify recon capability stripped from release
+      - name: Verify zero method hooks & recon stripped from release
         run: |
+          if grep -rn '\.hook(' app/src/main/java; then
+            echo "::error::Release source still contains Xposed method hook (.hook():"
+            exit 1
+          fi
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
           DEX=$(mktemp -d)
           unzip -o -q "$APK" 'classes*.dex' -d "$DEX"

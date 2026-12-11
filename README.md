@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.3.1-2B7DE9" alt="版本 v2.3.1">
+  <img src="https://img.shields.io/badge/Version-v2.3.2-2B7DE9" alt="版本 v2.3.2">
   <img src="https://img.shields.io/badge/Package-io.github.de4869.autoqqpet.next-4B8B3B" alt="独立包名可共存">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84" alt="Android 8.0 以上">
   <img src="https://img.shields.io/badge/LSPosed-模块-009688" alt="LSPosed 模块">
@@ -40,6 +40,13 @@
 ---
 
 ## 更新日志
+
+### v2.3.2
+
+- **停机与省电更彻底**：修复关掉托管后偶发被后台保活重新拉起的问题，停机或熔断时同步取消已排闹钟，切省电模式即时生效。
+- **风控与掉线保护更全面**：全链路拦截受限提示与持续未登录状态，触发后立即停机，主页提醒支持一键前往 QQ 查看。
+- **广告与检查更新更顺手**：历史广告页补齐后台领取开关，广告探测失败支持自动重试；检查更新改用不占限额的直连探测，断网不再锁死 6 小时。
+- **导入备份与群名单更稳**：配置备份改为批量一次性同步，并保护已选宠物群名单不被旧刷新覆盖；同步更新隐私与协议说明。
 
 ### v2.3.1
 
