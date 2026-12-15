@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * 激励视频原生 Kuikly 模块适配单测：覆盖加载/播放/上报契约、冷启动 code=13 重试、
  * 后台直领严禁拉起前台、宿主机业务码还原、立即取消与元数据失败可重试缓存。
  */
-class RewardAdApiTest {
+class RewardAdDiscoveryTest {
 
     interface FakeRenderContext {
         fun getContext(): Context?

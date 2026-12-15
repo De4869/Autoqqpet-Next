@@ -35,21 +35,34 @@ jobs:
         run: chmod +x gradlew && ./gradlew --no-daemon testDebugUnitTest
       - name: Assemble release
         run: ./gradlew --no-daemon assembleRelease
-      - name: Verify recon capability stripped from release
-        # 抓包/调试命令只在 src/debug：release dex 里不应出现这些标记。
+      - name: Verify recon capability stripped & ZygiskEntry kept in release
+        # 抓包/调试命令只在 src/debug：release dex 里不应出现这些标记，但必须保留 ZygiskEntry 供 JNI 入口加载。
         run: |
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
           DEX=$(mktemp -d)
           unzip -o -q "$APK" 'classes*.dex' -d "$DEX"
           HITS=$(cat "$DEX"/classes*.dex | strings -a | grep -E 'KuiklyPacketLogger|DebugCommands' || true)
           if [ -n "$HITS" ]; then echo "::error::Release APK still contains debug-only recon classes:"; echo "$HITS"; exit 1; fi
-          echo "OK: release dex contains no debug-only recon classes"
-      - name: Collect APK
+          if ! cat "$DEX"/classes*.dex | strings -a | grep -q 'ZygiskEntry'; then
+            echo "::error::Release APK missing ZygiskEntry (check proguard-rules.pro)"; exit 1
+          fi
+          echo "OK: release dex stripped recon classes and kept ZygiskEntry"
+      - name: Build Zygisk zero-hook module
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}${ANDROID_NDK_LATEST_HOME:-}" ] && [ ! -d "${ANDROID_HOME:-/nonexistent}/ndk" ]; then
+            NDK_PKG=$(sdkmanager --list 2>/dev/null | grep -oE "ndk;[0-9.]+" | sort -V | tail -1)
+            [ -n "$NDK_PKG" ] && yes | sdkmanager "$NDK_PKG" >/dev/null
+          fi
+          VER=$(grep -oP 'versionName "\K[^"]+' app/build.gradle)
+          mkdir -p out
+          chmod +x zygisk/build_zygisk.sh
+          OUT_ZIP="$PWD/out/Autoqqpet-Next-Zygisk-v${VER}-${GITHUB_SHA::7}.zip" bash zygisk/build_zygisk.sh
+      - name: Collect APK & Zygisk ZIP
         run: |
           VER=$(grep -oP 'versionName "\K[^"]+' app/build.gradle)
           mkdir -p out
           cp app/build/outputs/apk/release/*.apk "out/autoqqpet-next-v${VER}-${GITHUB_SHA::7}.apk"
-          sha256sum out/*.apk | tee out/SHA256.txt
+          (cd out && sha256sum *.apk *.zip | tee SHA256.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: autoqqpet-next-apk

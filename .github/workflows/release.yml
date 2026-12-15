@@ -48,7 +48,7 @@ jobs:
           fi
       - name: Assemble release
         run: ./gradlew --no-daemon assembleRelease
-      - name: Verify zero method hooks & recon stripped from release
+      - name: Verify zero method hooks, recon stripped & ZygiskEntry kept
         run: |
           if grep -rn '\.hook(' app/src/main/java; then
             echo "::error::Release source still contains Xposed method hook (.hook():"
@@ -59,12 +59,25 @@ jobs:
           unzip -o -q "$APK" 'classes*.dex' -d "$DEX"
           HITS=$(cat "$DEX"/classes*.dex | strings -a | grep -E 'KuiklyPacketLogger|DebugCommands' || true)
           if [ -n "$HITS" ]; then echo "::error::Release APK still contains debug-only recon classes:"; echo "$HITS"; exit 1; fi
+          if ! cat "$DEX"/classes*.dex | strings -a | grep -q 'ZygiskEntry'; then
+            echo "::error::Release APK missing ZygiskEntry (check proguard-rules.pro)"; exit 1
+          fi
+      - name: Build Zygisk zero-hook module
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}${ANDROID_NDK_LATEST_HOME:-}" ] && [ ! -d "${ANDROID_HOME:-/nonexistent}/ndk" ]; then
+            NDK_PKG=$(sdkmanager --list 2>/dev/null | grep -oE "ndk;[0-9.]+" | sort -V | tail -1)
+            [ -n "$NDK_PKG" ] && yes | sdkmanager "$NDK_PKG" >/dev/null
+          fi
+          VER=$(grep -oP 'versionName "\K[^"]+' app/build.gradle)
+          mkdir -p out
+          chmod +x zygisk/build_zygisk.sh
+          OUT_ZIP="$PWD/out/Autoqqpet-Next-Zygisk-v${VER}.zip" bash zygisk/build_zygisk.sh
       - name: Prepare release assets
         run: |
           VER=$(grep -oP 'versionName "\K[^"]+' app/build.gradle)
           mkdir -p out
           cp app/build/outputs/apk/release/*.apk "out/autoqqpet-next-v${VER}-release.apk"
-          (cd out && sha256sum *.apk > SHA256.txt)
+          (cd out && sha256sum *.apk *.zip > SHA256.txt)
           cat out/SHA256.txt
       - name: Check existing release assets
         id: existing
@@ -85,4 +98,5 @@ jobs:
           generate_release_notes: true
           files: |
             out/*.apk
+            out/*.zip
             out/SHA256.txt

@@ -20,10 +20,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.4.0-2B7DE9" alt="版本 v2.4.0">
+  <img src="https://img.shields.io/badge/Version-v2.5.0-2B7DE9" alt="版本 v2.5.0">
   <img src="https://img.shields.io/badge/Package-io.github.de4869.autoqqpet.next-4B8B3B" alt="独立包名可共存">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84" alt="Android 8.0 以上">
-  <img src="https://img.shields.io/badge/LSPosed-模块-009688" alt="LSPosed 模块">
+  <img src="https://img.shields.io/badge/Zygisk%20%7C%20LSPosed-双模零%20Hook-009688" alt="Zygisk / LSPosed 双模">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/源码许可-PolyForm%20Noncommercial%201.0.0-8899BB" alt="源码许可：PolyForm Noncommercial 1.0.0"></a>
 </p>
 
@@ -35,12 +35,19 @@
 >
 > - `Required Notice: Copyright © 2026 Juwan Hwang (https://github.com/Juwan-Hwang/Autoqqpet)`
 > - 延续原项目 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 协议：**永久免费、严格非商用、不收集任何数据**。
-> - 亦感谢社区分支 [As-Care/Autoqqpet](https://github.com/As-Care/Autoqqpet) 在官方广告模块入口、求解器优化与可靠性修复方面的开源借鉴。
+> - 亦感谢社区分支 [As-Care/Autoqqpet](https://github.com/As-Care/Autoqqpet) 在官方广告模块入口、Zygisk 零 Hook 注入、开职业、名片赞与可靠性修复方面的开源借鉴。
 > - 本分支的问题反馈请提交至 [De4869/Autoqqpet-Next/issues](https://github.com/De4869/Autoqqpet-Next/issues)，请勿打扰上游原仓库。
 
 ---
 
 ## 更新日志
+
+### v2.5.0
+
+- **支持 Zygisk 零 Hook 双模注入**：新增纯内存 DEX + 卸载 `.so` 的 Zygisk 注入模块（适配 `io.github.de4869.autoqqpet.next`），无需 LSPosed 勾选 QQ，同时无缝兼容 LSPosed。
+- **新增「开职业」与职业树自动解锁**：支持自动冲刺三隐藏与万象宗师，可配置金币留底与单次/每日上限自动解锁，完成后自动切回原模式。
+- **新增好友名片赞、每日分享与定时踩踩**：支持按 QQ 号独立名单自动名片赞（普通 10 / SVIP 20）、每日自动分享、手动快捷操作页及天璇每日学习道具领取。
+- **新增 QQ 首页快捷入口与疲劳值校准**：支持在 QQ 消息页顶部栏一键打开操作面板，新增最优排班预设、低心情自动短冒险恢复与当日疲劳校准。
 
 ### v2.4.0
 

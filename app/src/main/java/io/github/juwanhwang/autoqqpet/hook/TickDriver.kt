@@ -36,7 +36,7 @@ object TickDriver {
     @Volatile private var lastRunGen = 0
     /** 这些来源只是“补一轮”：状态机手上有新鲜排程时不另起。 */
     private val PASSIVE = setOf("watchdog", "auto-resend", "tick")
-    /** 最近一轮超过这么久没跑过，就算排程看着还在也放行补一轮（排程可能被系统吞了）。 */
+    /** 最近一轮超过这么久没跑过，就算排程看着还在也放行补一轮（排程可能被系统吞了；与 5min 复查周期匹配）。 */
     private const val STALE_TICK_MS = 20 * 60_000L
     private const val WAKE_TIMEOUT_MS = 90_000L
 
@@ -88,7 +88,10 @@ object TickDriver {
                 res = HostRuntime.runner?.tick() ?: "no-runner"
                 after(res)
                 PLog.i(TAG, "⏱ [$source] tick → $res")
-                if (!TickStatus.isSkip(res)) HostRuntime.sendStatus(res)
+                when {
+                    TickStatus.isOfflineStopped(res) -> HostRuntime.stopForOffline()
+                    !TickStatus.isSkip(res) -> HostRuntime.sendStatus(res)
+                }
             } catch (t: Throwable) {
                 PLog.e(TAG, "tick 驱动异常", t)
             } finally {

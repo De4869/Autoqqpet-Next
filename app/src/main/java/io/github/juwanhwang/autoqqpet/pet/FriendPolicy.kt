@@ -37,7 +37,8 @@ class FriendPolicy(context: Context) {
         /** 失败退避：`下次允许的毫秒;连续失败次数`。 */
         const val KEY_SPARK_BACKOFF = "spark_backoff"
         const val KEY_ROSTER_AT = "roster_at"
-        const val KEY_FULL_ROSTER_AT = "full_roster_at"
+        const val KEY_ROSTER_FULL_AT = "roster_full_at"
+        const val KEY_FULL_ROSTER_AT = KEY_ROSTER_FULL_AT
         const val KEY_SPARK_BL = "spark_bl"
         const val KEY_SPARK_POKED = "spark_poked"
         const val KEY_SPARKS = "sparks"
@@ -101,10 +102,28 @@ class FriendPolicy(context: Context) {
         }
 
         /** 与 [rememberSparks] 同一编码；界面进程也用它解主存副本。 */
+        fun encodeSparks(items: List<SparkEntry>): String = items.joinToString("~") {
+            listOf(
+                it.uin,
+                it.nick.replace("⋄", "").replace("~", "").ifBlank { it.uin },
+                it.stage.code,
+                it.days,
+                it.gapDays,
+                if (it.pokedToday) 1 else 0,
+                it.petId.replace("⋄", "").replace("~", ""),
+            ).joinToString("⋄")
+        }
+
         fun decodeSparks(text: String): List<SparkEntry> = text.split("~").mapNotNull {
             val f = it.split("⋄")
             if (f.size < 6 || f[0].isEmpty()) null
-            else SparkEntry(f[0], f[1], "", SparkStage.of(f[2].toLongOrNull() ?: 0), f[3].toIntOrNull() ?: 0, f[4].toIntOrNull() ?: -1, f[5] == "1")
+            else SparkEntry(
+                f[0], f[1], f.getOrNull(6).orEmpty(),
+                SparkStage.of(f[2].toLongOrNull() ?: 0),
+                f[3].toIntOrNull() ?: 0,
+                f[4].toIntOrNull() ?: -1,
+                f[5] == "1",
+            )
         }
     }
 
@@ -191,6 +210,11 @@ class FriendPolicy(context: Context) {
             if (obj.has(k)) ed.putString(k, dayList(k, obj.optString(k, "")))
         }
         obj.keys().forEach { k ->
+            if (k.startsWith("${KEY_SPARK_POKED}_") || k.startsWith("${KEY_SPARK_SKIP}_")) {
+                ed.putString(k, dayList(k, obj.optString(k, "")))
+            }
+        }
+        obj.keys().forEach { k ->
             if (k.startsWith("cap:") && obj.has(k)) {
                 val lp = (prefs.getString(k, "") ?: "").split(";"); val bp = obj.optString(k, "").split(";")
                 if (lp.size == 2 && bp.size == 2 && lp[0] == bp[0]) {
@@ -208,6 +232,7 @@ class FriendPolicy(context: Context) {
         }
         if (obj.has(KEY_ROSTER_AT) && rosterAt() > (obj.optString(KEY_ROSTER_AT, "").toLongOrNull() ?: 0L)) {
             ed.putString("roster", prefs.getString("roster", "") ?: "").putString(KEY_ROSTER_AT, rosterAt().toString())
+            if (fullRosterAt() > 0L) ed.putString(KEY_ROSTER_FULL_AT, fullRosterAt().toString())
         }
         if (obj.has(KEY_GROUPS_AT) && groupsAt() > (obj.optString(KEY_GROUPS_AT, "").toLongOrNull() ?: 0L)) {
             ed.putString(KEY_GROUPS_ROSTER, prefs.getString(KEY_GROUPS_ROSTER, "") ?: "")
@@ -365,8 +390,14 @@ class FriendPolicy(context: Context) {
         return changes.size
     }
 
-    fun sparkSkipToday(): Set<String> = daySet(KEY_SPARK_SKIP)
-    fun markSparkSkip(uin: String) = putDaySet(KEY_SPARK_SKIP, sparkSkipToday() + uin)
+    private fun pokedKey(accountUin: String): String =
+        accountUin.trim().takeIf { it.isNotEmpty() }?.let { "${KEY_SPARK_POKED}_$it" } ?: KEY_SPARK_POKED
+
+    private fun skipKey(accountUin: String): String =
+        accountUin.trim().takeIf { it.isNotEmpty() }?.let { "${KEY_SPARK_SKIP}_$it" } ?: KEY_SPARK_SKIP
+
+    fun sparkSkipToday(accountUin: String = ""): Set<String> = daySet(skipKey(accountUin))
+    fun markSparkSkip(uin: String, accountUin: String = "") = putDaySet(skipKey(accountUin), sparkSkipToday(accountUin) + uin)
 
     /** 今天已摸过的好友（0x96a6，每人每天一次）。 */
     fun patToday(): Set<String> = daySet(KEY_PAT_DONE)
@@ -396,32 +427,39 @@ class FriendPolicy(context: Context) {
         prefs.edit().putString(key, (listOf(today().toString()) + set.toList()).joinToString(";")).apply()
     }
 
-    /** 今天已踩过的人（按好友逐个记，跨天自动失效）。 */
-    fun pokedToday(): Set<String> {
-        val parts = (prefs.getString(KEY_SPARK_POKED, "") ?: "").split(";")
+    /** 今天已踩过的人（按当前 QQ 号隔离、跨天自动失效；accountUin 留空兼容旧单号键）。 */
+    fun pokedToday(accountUin: String = ""): Set<String> {
+        val parts = (prefs.getString(pokedKey(accountUin), "") ?: "").split(";")
         return if (parts.firstOrNull() == today().toString()) parts.drop(1).filter { it.isNotEmpty() }.toSet() else emptySet()
     }
 
-    /** 记“今天踩过”（不再截 300：好友可能上千，重启也不能重踩）+ 上次互动日。 */
-    fun markPoked(uin: String) {
-        val cur = pokedToday() + uin
+    /** 记“今天踩过”（不再截 300：好友可能上千，重启也不能重踩；按 QQ 号隔离，避免 A/B 切号互挡）+ 上次互动日。 */
+    fun markPoked(uin: String, accountUin: String = "") {
+        val key = pokedKey(accountUin)
+        val cur = pokedToday(accountUin) + uin
         val last = LinkedHashMap(sparkLastDays()); last.remove(uin); last[uin] = today()
         val lastText = last.entries.toList().takeLast(3000).joinToString(",") { "${it.key}:${it.value}" }
-        prefs.edit().putString(KEY_SPARK_POKED, (listOf(today().toString()) + cur.toList()).joinToString(";"))
+        prefs.edit().putString(key, (listOf(today().toString()) + cur.toList()).joinToString(";"))
             .putString(KEY_SPARK_LAST, lastText).apply()
         syncUp()
     }
 
-    /** 火花列表快照交主存给界面看：`uin⋄昵名⋄阶段⋄天数⋄断天数⋄今日已踩`，条目以 ~ 分隔。 */
+    /** 火花列表快照交主存给界面看：`uin⋄昵名⋄阶段⋄天数⋄断天数⋄今日已踩⋄petId`，条目以 ~ 分隔。 */
     fun rememberSparks(items: List<SparkEntry>, at: Long = System.currentTimeMillis()) {
-        val text = items.joinToString("~") {
-            listOf(it.uin, it.nick.replace("⋄", "").replace("~", "").ifBlank { it.uin }, it.stage.code, it.days, it.gapDays, if (it.pokedToday) 1 else 0).joinToString("⋄")
-        }
+        val text = encodeSparks(items)
         prefs.edit().putString(KEY_SPARKS, text).putString(KEY_SPARKS_AT, at.toString()).apply()   // 存串：主存回灌时 JSON 不分 Int/Long
         syncUp()
     }
 
-    fun sparks(): List<SparkEntry> = decodeSparks(prefs.getString(KEY_SPARKS, "") ?: "")
+    fun sparks(): List<SparkEntry> {
+        val raw = decodeSparks(prefs.getString(KEY_SPARKS, "") ?: "")
+        if (raw.isEmpty()) return raw
+        val at = prefs.getString(KEY_SPARKS_AT, "")?.toLongOrNull() ?: 0L
+        // 跨天后昨天的快照里 pokedToday=true 已过期：保留火花阶段/天数用于优先级排序，但必须把 pokedToday 归零，
+        // 否则在 3 小时刷新火花列表之前（或刷新失败时）会把昨天已互踩的好友误跳过！
+        val isToday = at > 0L && Day.of(at) == today()
+        return if (isToday) raw else raw.map { if (it.pokedToday) it.copy(pokedToday = false) else it }
+    }
 
     // ---- 已建立的雇佣（当天内复用同一雇佣，不重复挑人）----
     fun activeHire(): Pair<String, String>? {

@@ -218,8 +218,8 @@ class WriteBanAndRecoveryTest {
         assertEquals(1435, OptimalPlanner.effectiveEndMin(1400))
         assertEquals(1440, OptimalPlanner.effectiveEndMin(1437))
         // 预补给封顶 95，饱食满喂为 100
-        assertEquals(65 to 45, AutoRunner.preTaskCareTargets(50, 35, feedFullOn = false, estStaminaCost = 15, estCleanCost = 10))
-        assertEquals(100 to 95, AutoRunner.preTaskCareTargets(50, 90, feedFullOn = true, estStaminaCost = 15, estCleanCost = 20))
+        assertEquals(65 to 45, AutoRunner.preTaskCareTargets(50, 35, feedFullOn = false, staminaCost = 15, cleanCost = 10))
+        assertEquals(100 to 95, AutoRunner.preTaskCareTargets(50, 90, feedFullOn = true, staminaCost = 15, cleanCost = 20))
     }
 
     @Test

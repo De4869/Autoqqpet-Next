@@ -29,15 +29,15 @@ class CmdContext(val intent: Intent) {
     fun log(msg: String) { PLog.i("Autoqqpet", msg) }
 }
 
-/** 命令跑在哪条线：TICK=单线程串行（会动状态机的）；CMD=小线程池（查询/调试）。 */
-enum class Lane { TICK, CMD }
+/** 命令跑在哪条线：TICK=单线程串行（会动状态机的）；CMD=小线程池（查询/调试）；IMMEDIATE=立即同步执行（极轻量控制指令如取消）。 */
+enum class Lane { TICK, CMD, IMMEDIATE }
 
 class CommandSpec(val name: String, val lane: Lane, val help: String, val run: (CmdContext) -> Unit)
 
 /** 执行器：见 HostRuntime 头部的线程模型说明。 */
 object Workers {
-    val tick = Executors.newSingleThreadExecutor { r -> Thread(r, "Autoqqpet-Tick").apply { isDaemon = true } }
-    val cmd = Executors.newFixedThreadPool(2) { r -> Thread(r, "Autoqqpet-Cmd").apply { isDaemon = true } }
+    val tick = Executors.newSingleThreadExecutor { r -> Thread(r, "AsyncWorker-1").apply { isDaemon = true } }
+    val cmd = Executors.newFixedThreadPool(2) { r -> Thread(r, "AsyncWorker-2").apply { isDaemon = true } }
 }
 
 /**
@@ -52,19 +52,32 @@ object CommandRouter {
         CoreCommands.register(this)
         TaskCommands.register(this)
         FriendCommands.register(this)
-        io.github.juwanhwang.autoqqpet.hook.ReconHooks.registerDebugCommands(this)
+        register(ManualCommands.spec)
+        if (io.github.juwanhwang.autoqqpet.hook.ReconHooks.PRESENT) {
+            runCatching { io.github.juwanhwang.autoqqpet.hook.ReconHooks.registerDebugCommands(this) }
+        }
         register(CommandSpec("help", Lane.CMD, "打印全部命令") { c -> table.values.forEach { c.log("  ${it.name}（${it.lane}）— ${it.help}") } })
     }
 
     fun names(): List<String> = table.keys.toList()
 
     fun dispatch(intent: Intent) {
+        @Suppress("DEPRECATION")
+        runCatching {
+            intent.getParcelableExtra<android.app.PendingIntent>(
+                io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver.EXTRA_OPEN_APP_PI,
+            )
+        }.getOrNull()?.let { HostRuntime.openAppPendingIntent = it }
         val c = CmdContext(intent)
         val spec = table[c.action] ?: run { c.log("未知指令: ${c.action}"); return }
         runCatching { HostRuntime.daily?.pushEvent("▶ 指令 ${c.action} op=${c.op}") }
         val job = Runnable {
             try { spec.run(c) } catch (t: Throwable) { PLog.e("Autoqqpet", "❌ 指令 ${c.action} 失败", t) }
         }
-        if (spec.lane == Lane.TICK) Workers.tick.execute(job) else Workers.cmd.execute(job)
+        when (spec.lane) {
+            Lane.IMMEDIATE -> job.run()
+            Lane.TICK -> Workers.tick.execute(job)
+            Lane.CMD -> Workers.cmd.execute(job)
+        }
     }
 }

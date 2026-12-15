@@ -1,6 +1,7 @@
 package io.github.juwanhwang.autoqqpet.ui.screens
 
 import io.github.juwanhwang.autoqqpet.ui.theme.animateFloatIn
+import io.github.juwanhwang.autoqqpet.ui.theme.rememberHaptics
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.expandVertically
@@ -41,6 +42,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -64,10 +67,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.juwanhwang.autoqqpet.BuildConfig
+import io.github.juwanhwang.autoqqpet.pet.Schedule
 import io.github.juwanhwang.autoqqpet.ui.AlertActions
 import io.github.juwanhwang.autoqqpet.ui.Copy
 import io.github.juwanhwang.autoqqpet.ui.SettingsAnchor
 import io.github.juwanhwang.autoqqpet.ui.Route
+import io.github.juwanhwang.autoqqpet.ui.UpdateChecker
 import io.github.juwanhwang.autoqqpet.ui.components.AevumButton
 import io.github.juwanhwang.autoqqpet.ui.components.AevumCard
 import io.github.juwanhwang.autoqqpet.ui.components.AevumDialogHost
@@ -116,14 +121,26 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
     val snap = live.snapshot
     val now = live.now
     val c = Aevum.colors
+    val context = LocalContext.current
     val backend = live.backend
     val list = rememberLazyListState()
     var dialog by remember { mutableStateOf<DialogSpec?>(null) }
     var dismissBump by remember { mutableIntStateOf(0) }
+    var availableUpdate by remember { mutableStateOf<UpdateChecker.ReleaseInfo?>(null) }
     val toast = rememberToast()
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val reduced = reducedMotion
+
+    // 静默检查 GitHub 新版本（6 小时缓存，有新版本在状态卡左上角显示胶囊按钮）
+    LaunchedEffect(Unit) {
+        if (UpdateChecker.shouldAutoCheck(context)) {
+            val res = UpdateChecker.checkNow(context)
+            if (res is UpdateChecker.Outcome.UpdateAvailable) {
+                availableUpdate = res.release
+            }
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(c.canvas)) {
         LazyColumn(
@@ -148,7 +165,20 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                         }
                     },
                 ) {
-                    Staggered(1) { Stage(snap, now, onDiagnose = { onOpen(Route.DIAGNOSTICS) }) }
+                    Staggered(1) {
+                        Stage(
+                            snap = snap,
+                            now = now,
+                            onDiagnose = { onOpen(Route.DIAGNOSTICS) },
+                            onSync = {
+                                backend.refreshNow()
+                                live.refresh()
+                                toast.show("正在同步当前状态…")
+                            },
+                            availableUpdate = availableUpdate,
+                            onOpenUpdate = { info -> open(context, info.downloadUrl) },
+                        )
+                    }
                 }
             }
             item(key = "alert") {
@@ -156,8 +186,8 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                 AlertStrip(snap, dismissed, onAct = { b, id, incident ->
                     when (b.act) {
                         AlertActions.Act.MODULE_HELP -> dialog = DialogSpec(
-                            title = "在 LSPosed 里启用",
-                            message = "1. 打开 LSPosed（或 Vector），启用 Autoqqpet\n2. 作用域勾选 QQ\n3. 彻底关掉 QQ 再打开\n\n回到这里，状态会自动更新。",
+                            title = "如何启用注入模块",
+                            message = "【推荐 · Zygisk 零 Hook 模式】\n1. 在 KernelSU / Magisk / APatch 刷入 Autoqqpet Next Zygisk 模块并重启手机\n2. 请确认已在 LSPosed 中停用或取消勾选 Autoqqpet Next（避免重复注入）\n3. 打开一次 QQ 并等约 10 秒，回到这里即自动连接\n\n【传统 · LSPosed 模式】\n1. 打开 LSPosed（或 Vector），启用 Autoqqpet Next 并勾选 QQ\n2. 彻底关掉 QQ 再打开",
                             confirm = "知道了",
                         )
                         AlertActions.Act.DISMISS -> { if (id != null) { backend.dismissAlert(id, incident); dismissBump++ } }
@@ -240,6 +270,81 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                             CareerPicker(backend, live.dataVersion) { live.refresh() }
                         }
                         AnimatedVisibility(
+                            visible = snap.mode == "preset",
+                            enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                            exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+                        ) {
+                            Column {
+                                SectionLabel("优先什么")
+                                AevumCard(contentPadding = PaddingValues(vertical = Space.xs)) {
+                                    Schedule.PRESET_OPTIONS.forEachIndexed { idx, opt ->
+                                        val selected = snap.presetSchedule == opt.key
+                                        if (idx > 0) {
+                                            Box(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = Space.lg)
+                                                    .height(1.dp)
+                                                    .background(c.line),
+                                            )
+                                        }
+                                        val rowSource = remember { MutableInteractionSource() }
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 52.dp)
+                                                .selectable(
+                                                    selected = selected,
+                                                    interactionSource = rowSource,
+                                                    indication = LocalIndication.current,
+                                                    role = Role.RadioButton,
+                                                ) {
+                                                    backend.setPresetSchedule(opt.key)
+                                                    live.refresh()
+                                                }
+                                                .padding(horizontal = Space.lg, vertical = Space.sm),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    opt.label,
+                                                    style = AevumType.bodyStrong,
+                                                    color = if (selected) c.accent else c.ink,
+                                                )
+                                                Text(
+                                                    opt.shortDesc,
+                                                    style = AevumType.caption,
+                                                    color = c.inkMuted,
+                                                )
+                                            }
+                                            if (selected) {
+                                                Spacer(Modifier.width(Space.sm))
+                                                Icon(Glyphs.Check, contentDescription = "已选", tint = c.accent, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                                AnimatedVisibility(visible = Schedule.isAttrPreset(snap.presetSchedule)) {
+                                    Column {
+                                        Spacer(Modifier.height(Space.sm))
+                                        SectionLabel("练什么")
+                                        SegmentedPicker(
+                                            options = Copy.attrs.map { SegmentOption(it, it) },
+                                            selectedKey = snap.attr,
+                                            onSelect = { backend.setAttr(it); live.refresh() },
+                                            contentDescription = "要练的属性",
+                                        )
+                                    }
+                                }
+                                AnimatedVisibility(visible = snap.presetSchedule == Schedule.PRESET_POINTS_SAFE) {
+                                    Column {
+                                        Spacer(Modifier.height(Space.sm))
+                                        CareerPicker(backend, live.dataVersion) { live.refresh() }
+                                    }
+                                }
+                            }
+                        }
+                        AnimatedVisibility(
                             visible = snap.mode == "auto",
                             enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
                             exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
@@ -276,7 +381,47 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
                                         CareerPicker(backend, live.dataVersion) { live.refresh() }
                                     }
                                 }
+                                Spacer(Modifier.height(Space.sm))
+                                SectionLabel("冒险选哪个")
+                                val autoAdvCatalog = androidx.compose.runtime.remember(live.dataVersion) { backend.adventureCatalog() }
+                                val autoAdvOptions = listOf(SegmentOption("", "自动")) +
+                                    autoAdvCatalog.map { SegmentOption(it.name, "${it.name}·${it.duration.ifBlank { "${it.minutes}分钟" }}") } +
+                                    (if (snap.autoAdvName.isNotBlank() && autoAdvCatalog.none { it.name == snap.autoAdvName })
+                                        listOf(SegmentOption(snap.autoAdvName, snap.autoAdvName)) else emptyList())
+                                SegmentedPicker(
+                                    options = autoAdvOptions,
+                                    selectedKey = snap.autoAdvName,
+                                    onSelect = { backend.setAutoAdvName(it); live.refresh() },
+                                    contentDescription = "最优调度需要冒险时选哪个冒险",
+                                )
+                                Spacer(Modifier.height(Space.xs))
+                                FadingText(
+                                    if (snap.autoAdvName.isBlank()) {
+                                        "默认按每分钟净金币自动挑；想减少短冒险频次可选「诗和远方·2小时」（低心情恢复仍走短冒险）"
+                                    } else {
+                                        "最优调度派冒险时只走「${snap.autoAdvName}」（低心情自动恢复仍走短冒险，临近 0 点不跨天）"
+                                    },
+                                    AevumType.caption, c.inkMuted,
+                                    modifier = Modifier.padding(horizontal = Space.xs),
+                                )
                             }
+                        }
+                        AnimatedVisibility(
+                            visible = snap.mode == "career",
+                            enter = if (reduced) fadeIn(androidx.compose.animation.core.snap()) else expandVertically() + fadeIn(),
+                            exit = if (reduced) fadeOut(androidx.compose.animation.core.snap()) else shrinkVertically() + fadeOut(),
+                        ) {
+                            CareerModePanel(
+                                snap = snap,
+                                now = now,
+                                backend = backend,
+                                onRefresh = { live.refresh() },
+                                onOpenSettings = { group ->
+                                    SettingsAnchor.pending = group
+                                    onOpen(Route.SETTINGS)
+                                },
+                                onShowDialog = { spec -> dialog = spec },
+                            )
                         }
                         AnimatedVisibility(
                             visible = snap.mode == "only",
@@ -306,12 +451,14 @@ fun HomeScreen(live: LiveState, onOpen: (Route) -> Unit) {
             }
             snap.full?.pet?.takeIf { it.attrs != null || it.exp != null }?.let { p ->
                 item(key = "attrs") {
-                    Staggered(6) { AttrsCard(p.attrs, p.exp, snap.attr) }
+                    val focusAttr = if (snap.mode == "career") snap.career?.activeAttr?.ifBlank { "均衡" } ?: "均衡" else snap.attr
+                    Staggered(6) { AttrsCard(p.attrs, p.exp, focusAttr) }
                 }
             }
             snap.full?.today?.let { e ->
                 item(key = "earnings") {
-                    Staggered(6) { Column { Spacer(Modifier.height(Space.sm)); EarningsCard(e, earningsHero(snap.mode, snap.autoGoal), snap.attr) } }
+                    val focusAttr = if (snap.mode == "career") snap.career?.activeAttr?.ifBlank { "均衡" } ?: "均衡" else snap.attr
+                    Staggered(6) { Column { Spacer(Modifier.height(Space.sm)); EarningsCard(e, earningsHero(snap.mode, snap.autoGoal, snap.presetSchedule), focusAttr) } }
                 }
             }
             item(key = "today") {
@@ -353,7 +500,7 @@ private fun Header(snap: PetSnapshot, onSettings: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text("AUTOQQPET", style = AevumType.micro, color = c.inkMuted)
+            Text("AUTOQQPET NEXT", style = AevumType.micro, color = c.inkMuted)
             Spacer(Modifier.height(2.dp))
             val name = HeartbeatFields.petName(snap.heartbeat)
             Text(name ?: greeting(), style = AevumType.title, color = c.ink, modifier = Modifier.semantics { heading() })
@@ -392,8 +539,8 @@ private data class StageLook(
 private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
     val task = s.task
     return when (s.phase) {
-        Phase.CHECKING -> StageLook(c.rest, PetMood.AWAKE, "正在检查", "确认模块是否已在 LSPosed 启用", null, true, null, null)
-        Phase.MODULE_OFF -> StageLook(c.danger, PetMood.WORRIED, "模块还没启用", "在 LSPosed 里启用 Autoqqpet 并勾选 QQ", 0f, false, null, null)
+        Phase.CHECKING -> StageLook(c.rest, PetMood.AWAKE, "正在检查", "确认模块是否已注入 QQ", null, true, null, null)
+        Phase.MODULE_OFF -> StageLook(c.danger, PetMood.WORRIED, "模块还没启用", "刷入 Zygisk 模块后打开 QQ，或在 LSPosed 中启用", 0f, false, null, null)
         Phase.PAUSED -> StageLook(c.rest, PetMood.SLEEP, "托管已暂停", "已暂停，不会安排任务", 0f, false, null, null)
         Phase.CONNECTING -> StageLook(c.accent, PetMood.AWAKE, "正在连接 QQ", "等它的第一次心跳，通常不超过一分钟", null, true, null, null)
         Phase.LOST -> StageLook(
@@ -401,8 +548,11 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
             "已 ${Copy.ago(now - s.lastHeartbeatAt).removeSuffix("前")}没有心跳，正在静默尝试接回", 0f, false, null, null,
         )
         Phase.OFFLINE -> StageLook(
-            c.warning, PetMood.WORRIED, "QQ 连不上服务器",
-            "已持续 ${Copy.ago(now - s.netBadAt).removeSuffix("前")}，恢复后自动接着干", null, true, null, null,
+            c.warning, PetMood.WORRIED,
+            if (!s.autoOn) "QQ 貌似掉线了" else "QQ 连不上服务器",
+            if (!s.autoOn) "宠物托管已停止，请检查 QQ 在线状态后重新开启"
+            else "已持续 ${Copy.ago(now - s.netBadAt).removeSuffix("前")}，连续失败将自动停止托管",
+            null, s.autoOn, null, null,
         )
         Phase.CARE -> StageLook(c.care, PetMood.BUSY, "正在照顾", "喂食、洗澡，吃饱洗净再干活", null, true, null, null)
         Phase.EMPLOYED -> StageLook(c.accent, PetMood.BUSY, "被好友雇去打工了", employedSubtitle(s.full?.config), null, true, null, null)
@@ -439,10 +589,20 @@ private fun look(s: PetSnapshot, now: Long, c: AevumColors): StageLook {
 }
 
 @Composable
-private fun Stage(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit) {
+private fun Stage(
+    snap: PetSnapshot,
+    now: Long,
+    onDiagnose: () -> Unit,
+    onSync: () -> Unit = {},
+    availableUpdate: UpdateChecker.ReleaseInfo? = null,
+    onOpenUpdate: (UpdateChecker.ReleaseInfo) -> Unit = {},
+) {
     val c = Aevum.colors
+    val haptics = rememberHaptics()
     val l = look(snap, now, c)
     val tint by animateColorAsState(l.tint, snappySpring(), label = "stage_tint")
+    var syncCooldownUntil by remember { mutableStateOf(0L) }
+    val syncing = now < syncCooldownUntil
     AevumCard(
         modifier = Modifier.fillMaxWidth().padding(top = Space.md),
         shape = RoundedCornerShape(Radius.xl),
@@ -469,6 +629,62 @@ private fun Stage(snap: PetSnapshot, now: Long, onDiagnose: () -> Unit) {
                 leaf = c.adventure,
                 modifier = Modifier.size(132.dp),
             )
+            availableUpdate?.let { upd ->
+                Row(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .testTag("update_badge")
+                        .clip(RoundedCornerShape(50))
+                        .background(c.accent.copy(alpha = if (c.isDark) 0.22f else 0.12f))
+                        .clickable(role = Role.Button) {
+                            haptics.tick()
+                            onOpenUpdate(upd)
+                        }
+                        .semantics { contentDescription = "发现新版本 ${upd.tagName}，点击前往下载" }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Glyphs.ArrowUp,
+                        contentDescription = null,
+                        tint = c.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "${upd.tagName} 新版本",
+                        style = AevumType.caption,
+                        color = c.accent,
+                    )
+                }
+            }
+            Row(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .clip(RoundedCornerShape(50))
+                    .background(c.sunken)
+                    .clickable(enabled = !syncing, role = Role.Button) {
+                        haptics.tick()
+                        syncCooldownUntil = System.currentTimeMillis() + 3_000L
+                        onSync()
+                    }
+                    .semantics { contentDescription = "同步当前状态" }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Glyphs.Refresh,
+                    contentDescription = null,
+                    tint = if (syncing) c.accent else c.inkMuted,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (syncing) "同步中" else "同步",
+                    style = AevumType.caption,
+                    color = if (syncing) c.accent else c.inkMuted,
+                )
+            }
         }
         Spacer(Modifier.height(Space.md))
         Column(
@@ -618,7 +834,16 @@ private data class AlertLook(
     val incident: String = "",
 )
 
-private fun alertTitle(id: String): String = when (id) {
+internal fun careerAlertTitle(text: String): String = when {
+    text.contains("自动切换") -> "开职业完成 · 已自动切换"
+    text.contains("手动解锁") || text.contains("等待解锁") -> "开职业等待手动解锁"
+    text.contains("上限") -> "职业自动解锁受上限暂停"
+    text.contains("被拒") || text.contains("拒绝") -> "职业自动解锁受阻"
+    text.contains("达成") || text.contains("已全部解锁") || text.contains("万象宗师已解锁") || text.contains("仅提醒") -> "开职业目标已达成"
+    else -> "开职业进度提醒"
+}
+
+private fun alertTitle(id: String, text: String = ""): String = when (id) {
     "recall" -> "该召回了"
     "care_blocked" -> "照顾被服务器拒了"
     "fee" -> "学费不够"
@@ -627,13 +852,16 @@ private fun alertTitle(id: String): String = when (id) {
     "mail" -> "信箱有东西要手动领"
     "spark" -> "火花快清零了"
     "spark_tonight" -> "今晚火花会熄"
+    "career_done" -> careerAlertTitle(text)
+    "risk_pause" -> "安全保护已暂停托管"
     else -> "需要你看一眼"
 }
 
 private fun alertGlyph(id: String): ImageVector = when (id) {
-    "care_blocked", "fee", "idle" -> Glyphs.Warning
+    "care_blocked", "fee", "idle", "risk_pause" -> Glyphs.Warning
     "pay_tired" -> Glyphs.Moon
     "spark", "spark_tonight" -> Glyphs.Flame
+    "career_done" -> Glyphs.Sparkle
     "recall" -> Glyphs.Users
     else -> Glyphs.Bell
 }
@@ -648,7 +876,7 @@ private fun pickAlert(snap: PetSnapshot, dismissed: Set<String>, c: AevumColors)
     if (top != null) return AlertLook(
         alertGlyph(top.id),
         if (top.level == io.github.juwanhwang.autoqqpet.ui.data.FullSnapshot.Level.ACTION) c.care else c.accent,
-        alertTitle(top.id), top.text, AlertActions.forId(top.id), top.id, top.incident,
+        alertTitle(top.id, top.text), top.text, AlertActions.forId(top.id), top.id, top.incident,
     )
     // 旧后端（没有完整快照）才看那一行 alert 文本；新后端的同一条已经在上面的列表里
     if (full == null && snap.alert.isNotBlank() && AlertActions.legacyKey(snap.alert) !in dismissed) return AlertLook(

@@ -36,6 +36,7 @@ import org.json.JSONObject
  * 照着“火花”页的做法——相关的开关、上限、提醒放在一起；火花的全部设置只在火花页里，这里只留入口。
  */
 enum class Group(val title: String) {
+    MANUAL("手动操作"),
     KEEPALIVE("后台运行"),
     PLAN("干活"),
     MONEY("金币与雇佣"),
@@ -66,9 +67,11 @@ interface SettingsEnv {
     fun dialog(spec: DialogSpec)
     fun openFriendList(which: String)
     fun openGroupList() {}
+    fun openFatigueAlign() {}
     fun exportBackup() {}
     fun importBackup() {}
     fun checkUpdate() {}
+    val today: io.github.juwanhwang.autoqqpet.ui.data.TodayStats? get() = null
     fun note(text: String)
 }
 
@@ -196,6 +199,39 @@ private fun sd(d: Def): String = d.default as String
 object SettingsRegistry {
 
     val all: List<Setting> = listOf(
+        Link("manual", Group.MANUAL, "手动操作", Glyphs.Check, Route.MANUAL,
+            summary = { "踩踩好友、签到领食物、领取学习道具、每日分享、一键名片赞" }),
+        Link("profile_like", Group.MANUAL, "好友名片赞", Glyphs.Sparkle, Route.PROFILE_LIKE,
+            summary = { env ->
+                val on = env.backend.bool(K.PROFILE_LIKE_ON.key, false)
+                val min = env.backend.int(K.PROFILE_LIKE_AT_MIN.key, 8 * 60 + 30).coerceIn(0, 1439)
+                val time = "%02d:%02d".format(min / 60, min % 60)
+                val total = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets
+                    .parse(env.backend.profileLikeTargetsJson()).values.sumOf { it.size }
+                if (on) "自动 $time · 已勾 $total 人（独立于宠物托管）" else "手动模式 · 已勾 $total 人（可配多号名单与定时）"
+            }),
+        Toggle(
+            K.QQ_QUICK_ENTRY_ON.key, Group.MANUAL, "QQ 首页快捷入口", Glyphs.Sparkle,
+            on = "在 QQ 消息页顶部「+」左侧显示快捷入口图标，点开即可一键操作名片赞与宠物常用功能。",
+            off = "不在 QQ 顶部栏显示快捷入口图标。",
+            action = Backend.SETOPT, default = bd(K.QQ_QUICK_ENTRY_ON),
+        ),
+        Action(
+            "align_fatigue", Group.MANUAL, "疲劳值校准", Glyphs.Clock,
+            summary = { env ->
+                env.backend.alignFatigueStatus?.text ?: run {
+                    val t = env.today
+                    val planning = t?.planningStudyWorkMinutes?.takeIf { it >= 0 }
+                    val done = t?.studyWorkMinutes ?: 0
+                    if (planning != null) {
+                        "当前疲劳 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(planning)} · 已完成学工 ${io.github.juwanhwang.autoqqpet.ui.screens.fmtFatigueMin(done)}（点击对齐或校准）"
+                    } else {
+                        "对齐当日疲劳值：一键清理被拒/提前召回残留，或手动校准今日已学工时长。"
+                    }
+                }
+            },
+            run = { env -> env.openFatigueAlign() },
+        ),
         // ── 干活 ──
         // “去哪打工”（work_career）已移到主页（打工优先时显示）；这里只显示目录状态，手动刷新在「运行诊断」里
         Link(
@@ -205,11 +241,13 @@ object SettingsRegistry {
         Choice(
             K.ADV_MODE.key, Group.PLAN, "干活方式", Glyphs.Briefcase,
             options = listOf(
-                Option("auto", "最优调度", "按自动目标算今天的最优安排，就是主页选的那挡"),
+                Option("preset", "最优排班", "前 8h 自动跑最高效档，疲劳后切 45 分钟，临近 0 点自动降档不跨天"),
+                Option("auto", "最优调度", "按自动目标算今天的最优安排"),
+                Option("career", "开职业", "自动冲刺三隐藏与万象宗师，达成后按设定切换模式"),
+                Option("only", "只冒险", "不学习、不打工，只刷冒险"),
+                Option("custom", "排班", "按排班页自己排好的顺序做"),
                 Option("mix", "学习优先", "旧逻辑，疲惫后转冒险"),
                 Option("work", "工作优先", "旧逻辑，疲惫后转冒险"),
-                Option("only", "只冒险", "不学习、不打工，只刷冒险"),
-                Option("custom", "排班", "按排班页排好的顺序做"),
             ),
             default = sd(K.ADV_MODE), action = Backend.SETOPT,
         ),
@@ -253,7 +291,7 @@ object SettingsRegistry {
         ),
         NumberSetting(
             K.SHORT_ADV_GAP_S.key, Group.PLAN, "任务间隔", Glyphs.Compass,
-            unit = "秒", range = 0..3600, default = id(K.SHORT_ADV_GAP_S), presets = listOf(0, 10, 60, 180),
+            unit = "秒", range = 0..3600, default = id(K.SHORT_ADV_GAP_S), presets = listOf(0, 15, 45, 120),
             summary = { n -> if (n <= 0) "一件接一件不停" else "一件任务做完后，隔 $n 秒再开始下一件" },
             action = Backend.SETOPT,
         ),
@@ -299,6 +337,56 @@ object SettingsRegistry {
             on = "自动或排班派出的冒险刚出发就发现天色不对时，立刻召回重新出发。手动开的冒险不查。",
             off = "天色不对的冒险也照常跑完。",
             action = Backend.SETOPT, default = bd(K.ADV_WEATHER_RECALL_ON),
+        ),
+        Toggle(
+            K.JOB_AUTO_UNLOCK_ON.key, Group.PLAN, "职业树自动解锁", Glyphs.Sparkle,
+            on = "满足职业树晋升条件且金币安全时自动消耗金币解锁职业（遵守金币底线与上限）。",
+            off = "不自动花金币解锁，满足条件后由你在 QQ 里手动解锁。",
+            action = Backend.SETOPT, default = bd(K.JOB_AUTO_UNLOCK_ON),
+            confirmOn = { env ->
+                val reserve = env.int(K.GOLD_RESERVE.key, id(K.GOLD_RESERVE))
+                val maxSingle = env.int(K.JOB_UNLOCK_MAX_SINGLE.key, id(K.JOB_UNLOCK_MAX_SINGLE))
+                val maxDaily = env.int(K.JOB_UNLOCK_MAX_DAILY.key, id(K.JOB_UNLOCK_MAX_DAILY))
+                val capHint = buildString {
+                    append("单次上限：").append(if (maxSingle > 0) "$maxSingle 金币" else "不限")
+                    append(" · 每日上限：").append(if (maxDaily > 0) "$maxDaily 金币" else "不限")
+                }
+                DialogSpec(
+                    title = "开启职业树自动解锁？",
+                    message = "开启后，满足晋升条件的职业将自动消耗金币解锁，单次可能消耗 1,000～80,000+ 金币（高阶职业花费更高）。\n\n" +
+                        "安全保护：严格遵守金币底线（当前预留 $reserve 金币），并受下方上限限制（$capHint）。\n\n" +
+                        "默认仅在「开职业」模式下解锁冲刺目标，也可调整为全模式自动解锁 1~4 层。",
+                    confirm = "确认开启",
+                    dismiss = "先不用",
+                )
+            },
+        ),
+        Choice(
+            K.JOB_AUTO_UNLOCK_SCOPE.key, Group.PLAN, "自动解锁范围", Glyphs.Target,
+            options = listOf(
+                Option("target", "仅冲刺目标", "仅在「开职业」模式中自动解锁三隐藏与万象宗师（默认，最小权限）"),
+                Option("all", "全部职业树（1~4 层）", "全模式自动解锁满足条件的 1~4 层职业与万象宗师"),
+            ),
+            default = sd(K.JOB_AUTO_UNLOCK_SCOPE), action = Backend.SETOPT,
+            visible = { env -> env.bool(K.JOB_AUTO_UNLOCK_ON.key, bd(K.JOB_AUTO_UNLOCK_ON)) },
+        ),
+        NumberSetting(
+            K.JOB_UNLOCK_MAX_SINGLE.key, Group.PLAN, "单次解锁金币上限", Glyphs.Coin,
+            unit = "金币", range = 1..1_000_000, default = id(K.JOB_UNLOCK_MAX_SINGLE),
+            presets = listOf(5_000, 20_000, 50_000, 100_000),
+            summary = { n -> "单次自动解锁最多花费 $n 金币（仍受金币底线保护）" },
+            action = Backend.SETOPT, unlimitedValue = 0, step = 1_000,
+            sheetNote = "单次费用超过此上限的职业将跳过自动解锁，保留给你手动决定。",
+            visible = { env -> env.bool(K.JOB_AUTO_UNLOCK_ON.key, bd(K.JOB_AUTO_UNLOCK_ON)) },
+        ),
+        NumberSetting(
+            K.JOB_UNLOCK_MAX_DAILY.key, Group.PLAN, "每日解锁金币上限", Glyphs.Coin,
+            unit = "金币", range = 1..5_000_000, default = id(K.JOB_UNLOCK_MAX_DAILY),
+            presets = listOf(10_000, 50_000, 100_000, 200_000),
+            summary = { n -> "每天自动解锁累计最多花费 $n 金币（跨天清零）" },
+            action = Backend.SETOPT, unlimitedValue = 0, step = 5_000,
+            sheetNote = "达到每日上限后当日不再自动解锁，次日零点清零恢复。",
+            visible = { env -> env.bool(K.JOB_AUTO_UNLOCK_ON.key, bd(K.JOB_AUTO_UNLOCK_ON)) },
         ),
 
         Toggle(
@@ -410,8 +498,8 @@ object SettingsRegistry {
         ),
         Toggle(
             K.HUMAN_JITTER_ON.key, Group.KEEPALIVE, "类人随机防风控", Glyphs.Pulse,
-            on = "任务间隔自动叠加随机尾延，夜间暂停起止时刻每天随机漂移 ±12 分钟，消除机械定周期特征。",
-            off = "严格按设定秒数与整点时刻执行。",
+            on = "夜间暂停起止时刻每天随机漂移 ±12 分钟，叠加全链路拟人抖动，消除机械定周期特征。",
+            off = "夜间暂停严格按设定整点时刻执行。",
             action = Backend.SETOPT, default = bd(K.HUMAN_JITTER_ON),
         ),
         NumberSetting(
@@ -514,6 +602,12 @@ object SettingsRegistry {
             summary = { n -> "清洁低于 $n 先洗干净再干活" },
             action = Backend.SETOPT,
         ),
+        NumberSetting(
+            K.MOOD_ADV_FLOOR.key, Group.CARE, "低心情自动冒险恢复", Glyphs.Compass,
+            unit = "", range = 0..90, default = id(K.MOOD_ADV_FLOOR), presets = listOf(0, 20, 30, 50),
+            summary = { n -> if (n <= 0) "已关闭（不因心情低穿插冒险）" else "心情低于 $n 时自动穿插一趟短冒险恢复（30分钟内最多一次）" },
+            action = Backend.SETOPT,
+        ),
         Toggle(
             K.FEED_FULL_ON.key, Group.CARE, "饱食不足马上喂", Glyphs.Bolt,
             on = "照顾检查时只要饱食没满就喂到满，不等低于体力地板。",
@@ -589,7 +683,7 @@ object SettingsRegistry {
         ),
         NumberSetting(
             K.COINBAG_EVERY_MIN.key, Group.FREEBIES, "福袋扫描间隔", Glyphs.Coin,
-            unit = "分钟", range = 1..60, default = id(K.COINBAG_EVERY_MIN), presets = listOf(3, 5, 10, 20),
+            unit = "分钟", range = 1..60, default = id(K.COINBAG_EVERY_MIN), presets = listOf(5, 10, 20, 30),
             summary = { n -> "$n 分钟" },
             action = Backend.SETOPT,
             visible = { env -> env.bool(K.COINBAG_ON.key, bd(K.COINBAG_ON)) },
@@ -1094,11 +1188,17 @@ object SettingsRegistry {
     }
 
     /** 名册：`uin⋄昵称` 以 ~ 分隔。 */
-    fun roster(env: SettingsEnv): List<Pair<String, String>> =
-        csv(friends(env).optString("roster"), "~").mapNotNull {
+    fun roster(env: SettingsEnv): List<Pair<String, String>> = roster(env.context)
+
+    fun roster(context: Context): List<Pair<String, String>> {
+        val json = runCatching {
+            JSONObject(Store.prefs(context).getString(Store.EXTRACT_FRIENDS, "{}") ?: "{}")
+        }.getOrDefault(JSONObject())
+        return csv(json.optString("roster"), "~").mapNotNull {
             val kv = it.split("⋄")
             if (kv.size < 2 || kv[0].isEmpty()) null else kv[0] to kv[1]
         }.distinctBy { it.first }
+    }
 
     /** 宠物群名册（主存副本）。 */
     fun groupsRoster(env: SettingsEnv): List<io.github.juwanhwang.autoqqpet.pet.PetGroup> =

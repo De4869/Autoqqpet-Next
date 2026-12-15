@@ -5,6 +5,11 @@ import io.github.juwanhwang.autoqqpet.net.ProtoBuf
 import io.github.juwanhwang.autoqqpet.pet.Attributes
 import io.github.juwanhwang.autoqqpet.pet.BathItem
 import io.github.juwanhwang.autoqqpet.pet.DailyExp
+import io.github.juwanhwang.autoqqpet.pet.DailyGift
+import io.github.juwanhwang.autoqqpet.pet.DailyShareArk
+import io.github.juwanhwang.autoqqpet.pet.DailyShareClaim
+import io.github.juwanhwang.autoqqpet.pet.DailySharePanel
+import io.github.juwanhwang.autoqqpet.pet.DailyShareStatus
 import io.github.juwanhwang.autoqqpet.pet.DiaryEntry
 import io.github.juwanhwang.autoqqpet.pet.ItemStack
 import io.github.juwanhwang.autoqqpet.pet.ExpTask
@@ -597,6 +602,30 @@ object Parsers {
         return VipGift(ProtoBuf.firstVarint(d, 1).toInt(), ProtoBuf.firstString(d, 3).trim(), items)
     }
 
+    /** 0x9e9c_1 道具商店每日福利列表。 */
+    fun dailyGifts(body: ByteArray): List<DailyGift> {
+        if (body.isEmpty()) return emptyList()
+        val root = parse(body)
+        val inner = ProtoBuf.sub(root, 4)
+        val d = if (inner.isNotEmpty() && ProtoBuf.repeated(inner, 1).isNotEmpty()) inner else root
+        return ProtoBuf.repeated(d, 1).mapNotNull { item ->
+            val giftId = ProtoBuf.firstVarint(item, 1)
+            val name = ProtoBuf.firstString(item, 2).trim()
+            val ruleId = ProtoBuf.firstString(item, 7).trim()
+            if (giftId <= 0L && name.isEmpty() && ruleId.isEmpty()) null
+            else DailyGift(
+                giftId = giftId,
+                name = name,
+                tagType = ProtoBuf.firstVarint(ProtoBuf.sub(item, 5), 1).toInt(),
+                actId = ProtoBuf.firstString(item, 6).trim(),
+                ruleId = ruleId,
+                aid = ProtoBuf.firstString(item, 8).trim(),
+                claimStatus = ProtoBuf.firstVarint(item, 9).toInt(),
+                claimRemain = ProtoBuf.firstVarint(item, 11).toInt(),
+            )
+        }
+    }
+
     /**
      * 摸好友回包 0x96a6：{2: {1:次数, 2:心情增量(float)}}（内层）；抓包信封里是 `.4.2`。读不到=0。
      */
@@ -663,7 +692,12 @@ object Parsers {
     }
 
     /** 0x9c6d 签到回包：f1 = 操作后的现有库存；**空回包 = 今天已领**（返回 null）。 */
-    fun checkinStock(body: ByteArray): Long? = if (body.isEmpty()) null else ProtoBuf.firstVarint(parse(body), 1)
+    fun checkinStock(body: ByteArray): Long? {
+        if (body.isEmpty()) return null
+        val stock = ProtoBuf.firstVarint(parse(body), 1, -1)
+        require(stock >= 0) { "签到回包缺少饼干库存" }
+        return stock
+    }
 
     /** 0x9bf3 洗澡回包 f1 = 洗后清洁（写包回包首数 = 服务器新值，交接 §9.7④）；空 → null。 */
     fun bathClean(body: ByteArray): Long? = if (body.isEmpty()) null else ProtoBuf.firstVarint(parse(body), 1).takeIf { it > 0 }
@@ -786,6 +820,50 @@ object Parsers {
             beats = beats,
             rewards = rewards,
         )
+    }
+
+    /** 每日分享面板（0x9f34_1 / 0x9ef5_1 / 0x9ef6_1 的 f1）。 */
+    fun dailySharePanel(body: ByteArray): DailySharePanel? {
+        if (body.isEmpty()) return null
+        val root = runCatching { parse(body) }.getOrNull() ?: return null
+        val panel = ProtoBuf.sub(root, 1)
+        if (panel.isEmpty()) return null
+        val shareKey = ProtoBuf.firstString(panel, 1).trim()
+        val reward = ProtoBuf.sub(panel, 3)
+        val btn = ProtoBuf.sub(panel, 4)
+        if (shareKey.isEmpty() && reward.isEmpty() && btn.isEmpty()) return null
+        val code = ProtoBuf.firstVarint(btn, 1, 0L).toInt()
+        return DailySharePanel(
+            shareKey = shareKey,
+            status = DailyShareStatus.of(code),
+            buttonText = ProtoBuf.firstString(btn, 2).trim(),
+            rewardCount = ProtoBuf.firstString(reward, 2).trim(),
+            rewardText = ProtoBuf.firstString(reward, 3).trim(),
+            shareText = ProtoBuf.firstString(reward, 4).trim(),
+        )
+    }
+
+    /** 每日分享 Ark 回包（0x9ef4_1）：`f2=arkJson bytes, f3=shareToken`。 */
+    fun dailyShareArk(body: ByteArray): DailyShareArk? {
+        if (body.isEmpty()) return null
+        val root = runCatching { parse(body) }.getOrNull() ?: return null
+        val arkBytes = ProtoBuf.firstBytes(root, 2)
+        val arkJson = if (arkBytes.isEmpty()) "" else String(arkBytes, Charsets.UTF_8).trim()
+        val shareToken = ProtoBuf.firstString(root, 3).trim()
+        if (arkJson.isEmpty() || shareToken.isEmpty()) return null
+        return DailyShareArk(arkJson, shareToken)
+    }
+
+    /** 每日分享领奖回包（0x9ef6_1）：`f1=DailySharePanel, f2=AwardPanel`。 */
+    fun dailyShareAward(body: ByteArray): DailyShareClaim {
+        if (body.isEmpty()) return DailyShareClaim(null, emptyList())
+        val root = runCatching { parse(body) }.getOrNull() ?: return DailyShareClaim(null, emptyList())
+        val panel = dailySharePanel(body)
+        val awardPanel = ProtoBuf.sub(root, 2)
+        val awards = ProtoBuf.repeated(awardPanel, 1).mapNotNull { item ->
+            ProtoBuf.firstString(item, 2).trim().ifEmpty { null }
+        }
+        return DailyShareClaim(panel, awards)
     }
 
 }

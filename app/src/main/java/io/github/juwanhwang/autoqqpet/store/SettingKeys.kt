@@ -41,8 +41,13 @@ object SettingKeys {
     val ATTR = Def("attr", Type.STRING, "力量", "目标属性", "属性优先时要练的属性，最优调度和旧学习优先都用它；选「均衡」时学习在力量、智力、魅力之间轮着来", choices = listOf("力量", "智力", "魅力", "均衡"))
     val ADV_MODE = Def(
         "adv_mode", Type.STRING, "auto", "怎么干活",
-        "auto=最优调度，按自动目标算今天的最优安排，每趟重算；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
-        choices = listOf("auto", "mix", "work", "only", "custom"),
+        "preset=最优排班，内置低风控高收益预设排班；auto=最优调度，按自动目标算今天的最优安排，每趟重算；career=开职业，自动冲刺三隐藏与万象宗师；mix=学习优先，旧逻辑，疲惫后转冒险；work=打工优先，旧逻辑，疲惫后转冒险；only=只重复冒险；custom=自定义排班",
+        choices = listOf("preset", "auto", "career", "mix", "work", "only", "custom"),
+    )
+    val PRESET_SCHEDULE = Def(
+        "preset_schedule", Type.STRING, "gold_safe", "最优排班方案",
+        "最优排班选用的低风控预设方案：gold_safe=金币优先·低风控；points_safe=工分优先·低风控；attr_fast=属性优先·速冲版；attr_self=属性优先·自给版；work_4h=极简低频·4小时档",
+        choices = listOf("gold_safe", "points_safe", "attr_fast", "attr_self", "work_4h"),
     )
     val AUTO_GOAL = Def(
         "auto_goal", Type.STRING, "attr", "自动目标",
@@ -54,17 +59,16 @@ object SettingKeys {
         "最优调度属性优先时，学费不打折、收益按疲劳打折：none=不设线，打折也上；full=只在全额时段上课；no10=学工累计满 12 小时进一折时段就停课，是默认",
         choices = listOf("none", "full", "no10"),
     )
-    val FATIGUE_POLICY = Def(
-        "fatigue_policy", Type.STRING, "normal", "满8小时后策略",
-        "通用疲劳后策略（对金币优先、工分优先、属性优先、学习/工作优先均生效）：normal=按原调度折算继续跑；adv_8h=满 8 小时后只刷冒险，金币池见底后休眠到零点；rest_8h=满 8 小时后直接休眠到零点省电防风控；rest_12h=满 12 小时进一折档后休眠到零点；draw_8h=满 8 小时后专刷廉价短课抽隐藏职业",
-        choices = listOf("normal", "adv_8h", "rest_8h", "rest_12h", "draw_8h"),
-    )
     val BISCUIT_PRICE = i("biscuit_price", 5, "饼干单价", "最优调度算账用的饼干单价；游戏改价了就改这里", 0L..1_000_000L)
     val SOAP_PRICE = i("soap_price", 2, "香皂片单价", "最优调度算账用的香皂片单价；游戏改价了就改这里", 0L..1_000_000L)
     val ADV_MAX = i("adv_max", 0, "每日冒险上限", "0=不限，正数是每天最多冒险次数", 0L..1_000_000L)
     val ADV_ONLY_NAME = Def(
         "adv_only_name", Type.STRING, "", "只冒险刷哪个",
         "只冒险模式固定刷哪一个冒险，按名字存，与排班里选冒险是同一份目录，比如「附近走走」45 秒、「诗和远方」2 小时。空着就是自动，每轮选当时最划算的一条；选的那个一时做不了就回退自动。主页选了「只冒险」时可直接切换",
+    )
+    val AUTO_ADV_NAME = Def(
+        "auto_adv_name", Type.STRING, "", "最优调度冒险选哪个",
+        "最优调度需要冒险时固定派哪个冒险（空=自动按每分钟净金币选）；比如选「诗和远方」让学工满 12 小时后稳稳跑 2 小时冒险，低心情自动恢复仍走短冒险",
     )
     val ADV_WEATHER_RECALL_ON = b("adv_weather_recall_on", true, "天色不对自动召回", "冒险刚出发就发现天色不对时，立刻召回重新出发")
     val WORK_CAREER = Def("work_career", Type.LONG, 0L, "打工方向", "打工的职业方向，1 到 8，0=自动；时长档位每轮按实时读数选", range = 0L..99L)
@@ -80,6 +84,7 @@ object SettingKeys {
     val ATTR_LOSS_BUDGET = i("attr_loss_budget", 0, "今日可亏金币", "只对最优调度的属性优先有用：今天为了上课最多可以净花掉多少金币，期末金币底线改成早上金币减这个数，但不会低于金币预留；0=一分不亏，是默认", 0L..100_000L)
     val STAMINA_FLOOR = i("stamina_floor", 30, "体力地板", "低于此值先喂食", 0L..100L)
     val CLEAN_FLOOR = i("clean_floor", 30, "清洁地板", "低于此值先洗澡", 0L..100L)
+    val MOOD_ADV_FLOOR = i("mood_adv_floor", 30, "低心情自动冒险恢复", "宠物心情低于此值时，在下一趟学习/打工前自动穿插一趟短冒险恢复心情（0=关闭，30分钟内最多触发一次）", 0L..90L)
     val FEED_FULL_ON = b("feed_full_on", false, "饱食不足马上喂", "照顾检查时只要饱食没满就喂到满，不等低于体力地板；食物不够或喂食被临时禁止时照旧跳过")
     val AUTO_BUY = b("auto_buy_supplies", true, "自动补货", "饼干/香皂用完自动用金币买 10 个")
     val HIRE_MAX = i("hire_max", -1, "每日雇佣次数", "雇佣开工每天最多多少次", -1L..1_000_000L)
@@ -99,6 +104,17 @@ object SettingKeys {
     val SVIP_GIFT_ON = b("svip_gift_on", false, "每日领 SVIP 礼包", "每天自动领取 QQ SVIP 每日礼包（点券、饼干等）；不是 SVIP 或今天已领过会跳过")
     val DIARY_LIKE_ON = b("diary_like_on", false, "日记点赞", "每天给最近几篇日记点赞；已经点过的服务器不会理会，不会重复计")
     val DAILY_ITEM_ON = b("daily_item_on", false, "每日领学习道具", "每天领一次免费学习道具（高钙奶×1，出门学习可用）；已经领过会跳过")
+    val DAILY_SHARE_ON = b("daily_share_on", false, "自动每日分享", "按手机本地时间每天 00:10 起，每小时第 10 分钟后台检查一次每日分享并自动领取；当天领完即停，次日 00:10 自动恢复")
+    val DAILY_SHARE_TARGET_UIN = Def("daily_share_target_uin", Type.STRING, "", "每日分享好友 QQ", "每日分享发送卡片的目标好友 QQ 号")
+    val DAILY_SHARE_TARGET_NAME = Def("daily_share_target_name", Type.STRING, "", "每日分享好友昵称", "每日分享目标好友的保存昵称")
+    // —— 好友名片赞（独立于宠物托管主开关，支持同 QQ 切号按账号独立名单）——
+    val PROFILE_LIKE_ON = b("profile_like_on", false, "自动名片赞", "每天按设定时间自动给当前登录 QQ 已勾选的好友点满名片赞（普通 10 次 / SVIP 20 次），独立于宠物托管主开关")
+    val PROFILE_LIKE_AT_MIN = i("profile_like_at_min", 8 * 60 + 30, "自动点赞时间", "每天自动名片赞的触发时间（当天第几分钟，默认 08:30，底层自动附加 30~240 秒随机抖动）", 0L..1439L)
+    val PROFILE_LIKE_TARGETS = Def("profile_like_targets", Type.STRING, "", "名片赞好友名单", "按 QQ 号隔离的已勾选点赞好友名单（JSON 映射：账号UIN → 好友UIN列表）")
+    val QUICK_SPARK_TARGETS = Def("quick_spark_targets", Type.STRING, "", "快捷踩踩多号名单", "按 QQ 号隔离的一键踩踩专属好友名单（JSON 映射：账号UIN → 好友UIN列表）；某账号留空时回退沿用宠物好友列表与火花名单")
+    val DAILY_SPARK_ON = b("daily_spark_on", false, "定时自动踩一踩", "每天按设定时间自动执行一轮踩一踩（独立于宠物托管主开关；已配专属多号名单的账号优先按专属名单踩，未配账号沿用宠物好友列表）")
+    val DAILY_SPARK_AT_MIN = i("daily_spark_at_min", 8 * 60 + 20, "定时踩踩时间", "每天定时自动踩一踩的触发时间（当天第几分钟，默认 08:20，底层自动附加随机抖动并与名片赞/每日分享错峰）", 0L..1439L)
+    val QQ_QUICK_ENTRY_ON = b("qq_quick_entry_on", true, "QQ 首页快捷入口", "在 QQ 消息页顶部加号左侧显示快捷入口图标，点开即可一键执行名片赞、踩踩、分享好友、签到领食物与领取学习道具")
     val AD_GIFT_ON = b("ad_gift_on", false, "每日广告福利", "每天领取一次每日广告福利")
     val AD_COIN_ON = b("ad_coin_on", false, "结算广告金币", "打工结算后自动领取结算页的广告金币")
     val AD_BACKGROUND_CLAIM_ON = b("ad_background_claim_on", false, "后台领取广告奖励", "跳过广告播放直接上报完成领取；属于伪造广告曝光，可能触发账号风控或封禁，默认关（正常播放后领取）")
@@ -106,6 +122,11 @@ object SettingKeys {
     val WORK_ITEM_ON = b("work_item_on", false, "打工自动用加成道具", "每趟打工开始后自动用一瓶打工加成道具（元气美式/波波奶茶等，每杯+500金币）；背包里没有就跳过")
     val STUDY_ITEM_ON = b("study_item_on", false, "学习自动用加成道具", "每趟学习开始后自动用一瓶学习加成道具（高钙奶/咕噜酸奶等，每杯+1属性）；每趟限 1 杯，背包里没有就跳过")
     val ITEM_FULL_TIER_ONLY = b("item_full_tier_only", true, "仅全额时段用道具", "仅在当日学工未满 8 小时（100% 全额收益窗口）时喝任务加成饮料，8 小时疲劳打折后省下道具不浪费")
+    val FATIGUE_POLICY = Def(
+        "fatigue_policy", Type.STRING, "normal", "满8小时后策略",
+        "通用疲劳后策略（对金币优先、工分优先、属性优先、学习/工作优先均生效）：normal=按原调度折算继续跑；adv_8h=满 8 小时后只刷冒险，金币池见底后休眠到零点；rest_8h=满 8 小时后直接休眠到零点省电防风控；rest_12h=满 12 小时进一折档后休眠到零点；draw_8h=满 8 小时后专刷廉价短课抽隐藏职业",
+        choices = listOf("normal", "adv_8h", "rest_8h", "rest_12h", "draw_8h"),
+    )
     val FRIEND_CARE_ON = b("friend_care_on", false, "替好友喂食洗澡", "好友体力或清洁低于阈值时，用自己的饼干、香皂帮他喂食洗澡")
     val FRIEND_CARE_MAX = i("friend_care_max", 10, "每天最多帮几次", "喂食和洗澡合计次数；-1=不限", -1L..1_000_000L)
     val FRIEND_CARE_FLOOR = i("friend_care_floor", 60, "好友低于多少才帮", "好友体力/清洁低于此值才动手", 0L..100L)
@@ -129,7 +150,7 @@ object SettingKeys {
     val PAT_SPARK_ONLY = b("pat_spark_only", false, "只摸有火花的好友", "只摸火花列表里的好友，普通好友不摸")
     val HIRED_POLL_ON = b("hired_poll_on", true, "检查是否被雇佣", "每 10 分钟看一次通知找“雇佣了”，用来提醒被雇佣；关掉后不再定时看，但自动召回需要确认被雇佣时仍会现拉一次通知")
     val FEED_PUSH_ON = b("feed_push_on", false, "喂完通知好友", "替好友喂食成功后给对方发一条通知，在页面里亲手喂会自动发，替人喂不会")
-    // —— 群友互动（0x9b47_0 / 0x9b48_0，显式选群白名单）——
+    // —— 群友互动（Autoqqpet Next） ——
     val GROUP_ON = b("group_on", false, "开启群友互动", "对已勾选的宠物群成员开放踩踩、PK、领福袋、照顾及雇佣；未勾选任何群时不会触发群互动")
     val GROUP_POKE_ON = b("group_poke_on", true, "群友踩踩", "每天给已选群里的群友踩一踩，跳过今日已踩及排除名单，按节奏随机延迟防风控")
     val GROUP_POKE_MAX = i("group_poke_max", 30, "每日群友踩踩上限", "每天最多踩多少位群友；-1=不限，默认 30", -1L..1_000_000L)
@@ -142,25 +163,59 @@ object SettingKeys {
     val POWER_SAVE_KEEPALIVE_ON = b("keepalive_power_save_on", true, "省电保活模式", "默认开启：不常驻持有唤醒锁，仅在唤醒检查与恢复 QQ 时短暂持锁，并降低后台轮询频率以大幅省电；若后台频繁断心跳可关闭切回传统强保活")
     val SCREEN_PAUSE_ON = b("screen_pause_on", false, "息屏时暂停", "屏幕熄灭期间不发任何请求：不派新活、不照顾、不轮询，到期的任务也先不结算")
     val NOTIFY_OPEN = Def("notify_open", Type.STRING, "qq", "点通知打开", "点开模块发的通知（常驻、提醒）时打开哪个应用：qq=QQ（默认，与一直以来的行为相同）；app=模块主界面", choices = listOf("qq", "app"))
-    val NIGHT_PAUSE_ON = b("night_pause_on", false, "夜间暂停", "在设定的夜间时段不发任何请求：不派新活、不照顾、不轮询，到期的任务也先不结算")
+    val NIGHT_PAUSE_ON = b("night_pause_on", true, "夜间暂停", "在设定的夜间时段不发任何请求：不派新活、不照顾、不轮询，到期的任务也先不结算（默认开启 01:30–06:30，降低 24 小时连续发包风控）")
     val NIGHT_PAUSE_START = i("night_pause_start", 90, "夜间暂停开始", "夜间暂停从几点开始，按手机本地时间，默认 01:30；开始晚于结束就是跨过零点，比如 23:00 到 02:00", 0L..1439L)
     val NIGHT_PAUSE_END = i("night_pause_end", 390, "夜间暂停结束", "夜间暂停到几点结束，按手机本地时间，默认 06:30", 0L..1439L)
     val HUMAN_JITTER_ON = b("human_jitter_on", true, "类人随机防风控", "任务间隔自动叠加随机尾延（不再机械等间隔），夜间暂停起止时刻每天随机漂移 ±12 分钟，降低固定周期特征")
-    // 键名沿用 short_adv_gap_s（已存的值不丢）：2026-10-16 起语义推广为所有主任务的间隔，默认 20→10 秒
-    val SHORT_ADV_GAP_S = i("short_adv_gap_s", 10, "任务间隔", "一件任务做完后，隔多少秒再开始下一件；0 表示一件接一件不停", 0L..3600L)
+    // 键名沿用 short_adv_gap_s（已存的值不丢）：2026-10-16 起语义推广为所有主任务的间隔，默认 10 秒
+    val SHORT_ADV_GAP_S = i("short_adv_gap_s", 10, "任务间隔", "一件任务做完后，隔多少秒再开始下一件；默认 10 秒，0 表示一件接一件不停", 0L..3600L)
     val SETTLE_BUFFER_S = i("settle_buffer_s", 5, "结算等待", "任务时间到了之后，等多少秒再去结算；设得太小，服务器可能还没结清而拒绝", 0L..300L)
     val LOG_KEEP_DAYS = i("log_keep_days", 3, "日志保留天数", "按天的日志文件保留几天，含今天，1 到 14", 1L..14L)
 
+    // —— 开职业与职业树自动解锁 ——
+    val CAREER_TARGET = Def(
+        "career_target", Type.STRING, "all_in_one", "开职业目标",
+        "开职业模式的冲刺目标：hidden=三隐藏（武术家/梦境旅人/大明星）；master=万象宗师（三属性各满 2500）；all_in_one=一条龙（先开齐三隐藏，再自动续冲万象宗师）",
+        choices = listOf("hidden", "master", "all_in_one"),
+    )
+    val CAREER_AFTER_DONE = Def(
+        "career_after_done", Type.STRING, "prev", "开完职业后",
+        "开职业目标达成后的动作：prev=切回进入前的模式；preset=切到最优排班；auto=切到最优调度；only=切到只冒险；custom=切到自定义排班；notify=仅通知并保持待机",
+        choices = listOf("prev", "preset", "auto", "only", "custom", "notify"),
+    )
+    val CAREER_PREV_MODE = Def(
+        "career_prev_mode", Type.STRING, "auto", "进入开职业前的模式",
+        "内部记录：切入「开职业」前所使用的干活模式，供开完职业后「切回原模式」使用",
+        choices = listOf("preset", "auto", "only", "custom", "mix", "work"),
+    )
+    val CAREER_HIDDEN_PUSH_TIRED = b(
+        "career_hidden_push_tired", false, "三隐藏疲惫仍继续学",
+        "仅对三隐藏一层开职业生效：开启后即使过了学习停课线，只要金币高于预留，仍选最短目标属性课继续刷点亮；默认关（遵守停课线并转去赚钱）",
+    )
+    val JOB_AUTO_UNLOCK_ON = b(
+        "job_auto_unlock_on", false, "职业树自动解锁",
+        "满足职业树晋升条件且金币安全时自动消耗金币解锁职业（单次可能消耗 1,000～80,000+ 金币，默认关；首次开启需确认）",
+    )
+    val JOB_AUTO_UNLOCK_SCOPE = Def(
+        "job_auto_unlock_scope", Type.STRING, "target", "自动解锁范围",
+        "target=仅解锁当前「开职业」冲刺目标（最小权限，默认）；all=全模式自动解锁职业树 1~4 层与万象宗师",
+        choices = listOf("target", "all"),
+    )
+    val JOB_UNLOCK_MAX_SINGLE = i("job_unlock_max_single", 0, "单次解锁金币上限", "单次自动解锁允许消耗的最高金币数（0=不限，仍受金币预留保护）", 0L..1_000_000L)
+    val JOB_UNLOCK_MAX_DAILY = i("job_unlock_max_daily", 0, "每日解锁金币上限", "每天自动解锁累计允许消耗的最高金币数（0=不限，跨天清零）", 0L..5_000_000L)
+
     val ALL: List<Def> = listOf(
-        AUTO_ON, ATTR, ADV_MODE, AUTO_GOAL, STUDY_BRAKE, FATIGUE_POLICY, ADV_MAX, ADV_ONLY_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
-        GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
-        SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
+        AUTO_ON, ATTR, ADV_MODE, PRESET_SCHEDULE, AUTO_GOAL, STUDY_BRAKE, FATIGUE_POLICY, ADV_MAX, ADV_ONLY_NAME, AUTO_ADV_NAME, ADV_WEATHER_RECALL_ON, WORK_CAREER, HIRE_ALERT_ON, RECALL_ON, RECALL_MODE, RECALL_EXTERNAL_ON, HIRE_ON, SCHEDULE_JSON,
+        GOLD_RESERVE, ATTR_LOSS_BUDGET, STAMINA_FLOOR, CLEAN_FLOOR, MOOD_ADV_FLOOR, FEED_FULL_ON, AUTO_BUY, BISCUIT_PRICE, SOAP_PRICE, HIRE_MAX, PK_ON, PK_BLACKLIST_ON_LOSS, PK_MAX,
+        SETTLE_VIEW_ON, LEARN_REWARDS_ON, PROGRESS_ON, ENCOURAGE_TIMES, MAIL_CHECK_ON, CHECKIN_FOOD_ON, COINBAG_ON, COINBAG_MAX, COINBAG_EVERY_MIN, SVIP_GIFT_ON, DIARY_LIKE_ON, DAILY_ITEM_ON, DAILY_SHARE_ON, DAILY_SHARE_TARGET_UIN, DAILY_SHARE_TARGET_NAME, PROFILE_LIKE_ON, PROFILE_LIKE_AT_MIN, PROFILE_LIKE_TARGETS, QUICK_SPARK_TARGETS, DAILY_SPARK_ON, DAILY_SPARK_AT_MIN, QQ_QUICK_ENTRY_ON, AD_GIFT_ON, AD_COIN_ON, AD_BACKGROUND_CLAIM_ON, AD_SWEEP_MAX,
         WORK_ITEM_ON, STUDY_ITEM_ON, ITEM_FULL_TIER_ONLY,
         FRIEND_CARE_ON, FRIEND_CARE_MAX, FRIEND_CARE_FLOOR, FRIEND_ONECLICK_ON, FRIEND_ONECLICK_MAX, DAILY_REPORT_ON,
         MAIL_CLAIM_ON, SETTLE_CLAIM_ON, ATTR_READ_ON, EXP_READ_ON, PK_MARGIN, SPARK_ON, SPARK_MAX, SPARK_PER_ROUND, SPARK_REMIND_ON,
         SPARK_TONIGHT_ON, SPARK_TONIGHT_AT, SPARK_RETURN_ON, PAT_ON, PAT_SPARK_ONLY, HIRED_POLL_ON, FEED_PUSH_ON,
         GROUP_ON, GROUP_POKE_ON, GROUP_POKE_MAX, GROUP_PK_ON, GROUP_COINBAG_ON, GROUP_CARE_ON, GROUP_HIRE_ON,
         ALARM_CLOCK_ON, POWER_SAVE_KEEPALIVE_ON, SCREEN_PAUSE_ON, NOTIFY_OPEN, NIGHT_PAUSE_ON, NIGHT_PAUSE_START, NIGHT_PAUSE_END, HUMAN_JITTER_ON, SHORT_ADV_GAP_S, SETTLE_BUFFER_S, LOG_KEEP_DAYS,
+        CAREER_TARGET, CAREER_AFTER_DONE, CAREER_PREV_MODE, CAREER_HIDDEN_PUSH_TIRED,
+        JOB_AUTO_UNLOCK_ON, JOB_AUTO_UNLOCK_SCOPE, JOB_UNLOCK_MAX_SINGLE, JOB_UNLOCK_MAX_DAILY,
     )
 
     private val BY_KEY = ALL.associateBy { it.key }

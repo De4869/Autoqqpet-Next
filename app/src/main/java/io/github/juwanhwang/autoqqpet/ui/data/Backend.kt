@@ -3,11 +3,18 @@ package io.github.juwanhwang.autoqqpet.ui.data
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.os.Messenger
 import androidx.compose.runtime.MutableIntState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import io.github.juwanhwang.autoqqpet.pet.ManualAction
 import io.github.juwanhwang.autoqqpet.ModulePrefs
 import io.github.juwanhwang.autoqqpet.keepalive.KeepAliveService
-import io.github.juwanhwang.autoqqpet.keepalive.StatusStore
 import io.github.juwanhwang.autoqqpet.pet.AdSweepState
 import io.github.juwanhwang.autoqqpet.pet.JobCatalog
 import io.github.juwanhwang.autoqqpet.pet.Schedule
@@ -73,11 +80,222 @@ class Backend(context: Context) {
     /** 发一条 CMD 广播给 QQ 进程（带 FLAG_RECEIVER_FOREGROUND 降低小米等 ROM 的后台广播延迟）。 */
     fun send(action: String, extras: Intent.() -> Unit = {}) {
         runCatching {
-            ctx.sendBroadcast(
-                Intent(ACTION_CMD).setPackage(QQ).addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
-                    .putExtra("action", action).apply(extras),
-            )
+            val i = Intent(ACTION_CMD).setPackage(QQ).addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtra("action", action)
+            runCatching {
+                i.putExtra(
+                    io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver.EXTRA_OPEN_APP_PI,
+                    io.github.juwanhwang.autoqqpet.keepalive.StatusReceiver.createOpenAppPendingIntent(ctx),
+                )
+            }
+            ctx.sendBroadcast(i.apply(extras))
         }
+    }
+
+    data class ManualStatus(val text: String, val pending: Boolean)
+    private val manualResults = mutableStateMapOf<ManualAction, ManualStatus>()
+    private val manualRequests = mutableMapOf<ManualAction, Any>()
+
+    fun manualStatus(action: ManualAction): ManualStatus? = manualResults[action]
+
+    fun runManual(action: ManualAction) {
+        if (manualResults[action]?.pending == true) return
+        val token = Any()
+        manualRequests[action] = token
+        manualResults[action] = ManualStatus("正在等待 QQ 回应…", true)
+        val main = Handler(Looper.getMainLooper())
+        val timeout = Runnable {
+            if (manualRequests[action] === token) {
+                manualResults[action] = ManualStatus("暂未收到结果，请查看 QQ 是否在运行及当日日志", false)
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (manualRequests[action] === token) {
+                main.removeCallbacks(timeout)
+                val pending = msg.arg1 == 0
+                manualResults[action] = ManualStatus(msg.data.getString("text").orEmpty(), pending)
+                if (pending) main.postDelayed(timeout, 180_000L) else manualRequests.remove(action)
+            }
+            true
+        })
+        main.postDelayed(timeout, 30_000L)
+        send(ManualAction.COMMAND) {
+            putExtra("op", action.name)
+            putExtra("reply", reply)
+            if (action == ManualAction.DAILY_SHARE) {
+                putExtra("uin", prefs.getString(SettingKeys.DAILY_SHARE_TARGET_UIN.key, "") ?: "")
+                putExtra("name", prefs.getString(SettingKeys.DAILY_SHARE_TARGET_NAME.key, "") ?: "")
+            } else if (action == ManualAction.PROFILE_LIKE) {
+                putExtra("targets", prefs.getString(SettingKeys.PROFILE_LIKE_TARGETS.key, "") ?: "")
+            } else if (action == ManualAction.SPARK) {
+                putExtra("quick_spark_targets", prefs.getString(SettingKeys.QUICK_SPARK_TARGETS.key, "") ?: "")
+            }
+        }
+    }
+
+    var profileLikeFriendsStatus by androidx.compose.runtime.mutableStateOf<ManualStatus?>(null)
+        private set
+
+    var alignFatigueStatus by androidx.compose.runtime.mutableStateOf<ManualStatus?>(null)
+        private set
+    private var alignFatigueToken: Any? = null
+
+    /**
+     * 对齐当日学工疲劳值：[targetMin] < 0 为按今日实际台账自动对齐（清理历史被拒虚算行并归零偏移），
+     * >= 0 为手动校准到指定分钟数。结果经 Messenger 回传并立刻请求一帧新快照。
+     */
+    fun alignFatigue(targetMin: Int = -1, onDone: (String) -> Unit = {}) {
+        if (alignFatigueStatus?.pending == true) return
+        val token = Any()
+        alignFatigueToken = token
+        alignFatigueStatus = ManualStatus("正在向 QQ 同步对齐当日疲劳值…", true)
+        val main = Handler(Looper.getMainLooper())
+        val timeout = Runnable {
+            if (alignFatigueToken === token) {
+                val msg = "暂未收到 QQ 回应，请确认 QQ 在运行后重试"
+                alignFatigueStatus = ManualStatus(msg, false)
+                alignFatigueToken = null
+                onDone(msg)
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (alignFatigueToken === token) {
+                main.removeCallbacks(timeout)
+                val text = msg.data.getString("text").orEmpty().ifBlank { "已对齐当日疲劳值" }
+                alignFatigueStatus = ManualStatus(text, false)
+                alignFatigueToken = null
+                askSnapshot()
+                onDone(text)
+            }
+            true
+        })
+        main.postDelayed(timeout, 20_000L)
+        send("align_fatigue") {
+            putExtra("minutes", targetMin)
+            putExtra("reply", reply)
+        }
+    }
+
+    fun lastProfileLikeUin(): String = prefs.getString("profile_like_last_uin", "") ?: ""
+
+    fun cachedProfileFriends(uin: String): io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot? {
+        if (uin.isBlank()) return null
+        return io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot.parse(
+            prefs.getString("profile_like_cache_$uin", ""),
+        )
+    }
+
+    fun profileLikeTargetsJson(): String =
+        prefs.getString(SettingKeys.PROFILE_LIKE_TARGETS.key, "") ?: ""
+
+    fun quickSparkTargetsJson(): String =
+        prefs.getString(SettingKeys.QUICK_SPARK_TARGETS.key, "") ?: ""
+
+    fun setQuickSparkTargetsFor(selfUin: String, targets: Collection<String>) = guard {
+        val updated = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.updateFor(
+            quickSparkTargetsJson(), selfUin, targets,
+        )
+        prefs.edit().putString(SettingKeys.QUICK_SPARK_TARGETS.key, updated).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.QUICK_SPARK_TARGETS.key to updated))
+        setOpt(SettingKeys.QUICK_SPARK_TARGETS.key, updated)
+    }
+
+    /** 已知的本机 QQ 号列表（汇总最近登录号、名片赞名单、快捷踩踩名单及已缓存的好友快照）。 */
+    fun knownAccountUins(): List<String> {
+        val out = LinkedHashSet<String>()
+        lastProfileLikeUin().takeIf { it.isNotBlank() && it.all(Char::isDigit) }?.let { out += it }
+        io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.parse(quickSparkTargetsJson()).keys.forEach { out += it }
+        io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.parse(profileLikeTargetsJson()).keys.forEach { out += it }
+        prefs.all.keys.filter { it.startsWith("profile_like_cache_") }.forEach { k ->
+            val u = k.removePrefix("profile_like_cache_")
+            if (u.isNotBlank() && u.all(Char::isDigit)) out += u
+        }
+        return out.toList()
+    }
+
+    fun setProfileLikeTargetsFor(selfUin: String, targets: Collection<String>) = guard {
+        val updated = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeTargets.updateFor(
+            profileLikeTargetsJson(), selfUin, targets,
+        )
+        prefs.edit().putString(SettingKeys.PROFILE_LIKE_TARGETS.key, updated).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.PROFILE_LIKE_TARGETS.key to updated))
+        setOpt(SettingKeys.PROFILE_LIKE_TARGETS.key, updated)
+    }
+
+    fun setProfileLikeTime(minutesOfDay: Int) = guard {
+        val clamped = minutesOfDay.coerceIn(0, 1439)
+        prefs.edit().putInt(SettingKeys.PROFILE_LIKE_AT_MIN.key, clamped).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.PROFILE_LIKE_AT_MIN.key to clamped))
+        setOpt(SettingKeys.PROFILE_LIKE_AT_MIN.key, clamped.toString())
+    }
+
+    fun setDailySparkTime(minutesOfDay: Int) = guard {
+        val clamped = minutesOfDay.coerceIn(0, 1439)
+        prefs.edit().putInt(SettingKeys.DAILY_SPARK_AT_MIN.key, clamped).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.DAILY_SPARK_AT_MIN.key to clamped))
+        setOpt(SettingKeys.DAILY_SPARK_AT_MIN.key, clamped.toString())
+    }
+
+    fun fetchProfileLikeFriends(onDone: (io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot?) -> Unit = {}) {
+        if (profileLikeFriendsStatus?.pending == true) return
+        profileLikeFriendsStatus = ManualStatus("正在向 QQ 读取当前账号好友列表…", true)
+        val main = Handler(Looper.getMainLooper())
+        var finished = false
+        val timeout = Runnable {
+            if (!finished) {
+                finished = true
+                profileLikeFriendsStatus = ManualStatus("读取超时，请确认 QQ 已打开并登录", false)
+                onDone(null)
+            }
+        }
+        val reply = Messenger(Handler(Looper.getMainLooper()) { msg ->
+            if (!finished) {
+                finished = true
+                main.removeCallbacks(timeout)
+                val ok = msg.arg1 == 1
+                val text = msg.data.getString("text").orEmpty()
+                val payload = msg.data.getString("payload").orEmpty()
+                val snap = if (ok && payload.isNotEmpty()) {
+                    io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot.parse(payload)
+                } else null
+                if (snap != null) {
+                    prefs.edit()
+                        .putString("profile_like_last_uin", snap.selfUin)
+                        .putString("profile_like_cache_${snap.selfUin}", snap.encode())
+                        .apply()
+                }
+                profileLikeFriendsStatus = ManualStatus(text.ifBlank { if (snap != null) "已刷新好友列表" else "读取失败" }, false)
+                onDone(snap)
+            }
+            true
+        })
+        main.postDelayed(timeout, 15_000L)
+        send("profile_like_friends") {
+            putExtra("reply", reply)
+        }
+    }
+
+    /** 保存每日分享目标好友（写界面 prefs + 合并主存 + 下发给在线的 QQ）。 */
+    fun setDailyShareTarget(uin: String, name: String) = guard {
+        val cleanUin = uin.trim()
+        val cleanName = name.trim()
+        prefs.edit()
+            .putString(SettingKeys.DAILY_SHARE_TARGET_UIN.key, cleanUin)
+            .putString(SettingKeys.DAILY_SHARE_TARGET_NAME.key, cleanName)
+            .apply()
+        touched()
+        Store.mergeSettingsLocal(
+            ctx,
+            mapOf(
+                SettingKeys.DAILY_SHARE_TARGET_UIN.key to cleanUin,
+                SettingKeys.DAILY_SHARE_TARGET_NAME.key to cleanName,
+            ),
+        )
+        setOpt(SettingKeys.DAILY_SHARE_TARGET_UIN.key, cleanUin)
+        setOpt(SettingKeys.DAILY_SHARE_TARGET_NAME.key, cleanName)
     }
 
     // ── 主页 ─────────────────────────────────────────
@@ -91,10 +309,20 @@ class Backend(context: Context) {
     /** 最优调度的目标（gold/points/attr）：写 UI 存 + 走通用 setopt 通道让 QQ 侧立即生效。 */
     val autoGoal: String get() = prefs.getString(KEY_AUTO_GOAL, "attr") ?: "attr"
 
+    /** 最优排班所选的低风控预设方案（gold_safe/points_safe/attr_fast/attr_self/work_4h）。 */
+    val presetSchedule: String
+        get() = prefs.getString(KEY_PRESET_SCHEDULE, Schedule.PRESET_GOLD_SAFE) ?: Schedule.PRESET_GOLD_SAFE
+
     fun setAutoGoal(value: String) = guard {
         prefs.edit().putString(KEY_AUTO_GOAL, value).apply()
         touched()
         setOpt(KEY_AUTO_GOAL, value)
+    }
+
+    fun setPresetSchedule(value: String) = guard {
+        prefs.edit().putString(KEY_PRESET_SCHEDULE, value).apply()
+        touched()
+        setOpt(KEY_PRESET_SCHEDULE, value)
     }
 
     fun setAttr(value: String) = guard {
@@ -104,9 +332,99 @@ class Backend(context: Context) {
     }
 
     fun setMode(key: String) = guard {
+        recordPrevModeIfEnteringCareer(key)
         prefs.edit().putString(KEY_MODE, key).apply()
         touched()
         send("adv") { putExtra("op", key) }
+    }
+
+    /** 切入「开职业」前记录原干活模式，供开完职业后「切回原模式」使用。 */
+    private fun recordPrevModeIfEnteringCareer(nextMode: String) {
+        if (nextMode != "career") return
+        val prev = mode
+        if (prev == "career" || prev !in SettingKeys.CAREER_PREV_MODE.choices) return
+        prefs.edit().putString(SettingKeys.CAREER_PREV_MODE.key, prev).apply()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CAREER_PREV_MODE.key to prev))
+        setOpt(SettingKeys.CAREER_PREV_MODE.key, prev)
+    }
+
+    /** 「开职业」与职业树自动解锁设置读写（同步本地 prefs + 主存 + QQ setopt）。 */
+    val careerTarget: String
+        get() = SettingKeys.string(prefs, SettingKeys.CAREER_TARGET)
+
+    val careerAfterDone: String
+        get() = SettingKeys.string(prefs, SettingKeys.CAREER_AFTER_DONE)
+
+    val careerPrevMode: String
+        get() = SettingKeys.string(prefs, SettingKeys.CAREER_PREV_MODE)
+
+    val careerHiddenPushTired: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.CAREER_HIDDEN_PUSH_TIRED)
+
+    val jobAutoUnlockOn: Boolean
+        get() = SettingKeys.bool(prefs, SettingKeys.JOB_AUTO_UNLOCK_ON)
+
+    val jobAutoUnlockScope: String
+        get() = SettingKeys.string(prefs, SettingKeys.JOB_AUTO_UNLOCK_SCOPE)
+
+    val jobUnlockMaxSingle: Int
+        get() = SettingKeys.int(prefs, SettingKeys.JOB_UNLOCK_MAX_SINGLE)
+
+    val jobUnlockMaxDaily: Int
+        get() = SettingKeys.int(prefs, SettingKeys.JOB_UNLOCK_MAX_DAILY)
+
+    fun setCareerTarget(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.CAREER_TARGET, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.CAREER_TARGET.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CAREER_TARGET.key to v))
+        setOpt(SettingKeys.CAREER_TARGET.key, v)
+    }
+
+    fun setCareerAfterDone(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.CAREER_AFTER_DONE, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.CAREER_AFTER_DONE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CAREER_AFTER_DONE.key to v))
+        setOpt(SettingKeys.CAREER_AFTER_DONE.key, v)
+    }
+
+    fun setCareerHiddenPushTired(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key to value))
+        setOpt(SettingKeys.CAREER_HIDDEN_PUSH_TIRED.key, value)
+    }
+
+    fun setJobAutoUnlockOn(value: Boolean) = guard {
+        prefs.edit().putBoolean(SettingKeys.JOB_AUTO_UNLOCK_ON.key, value).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_AUTO_UNLOCK_ON.key to value))
+        setOpt(SettingKeys.JOB_AUTO_UNLOCK_ON.key, value)
+    }
+
+    fun setJobAutoUnlockScope(value: String) = guard {
+        val v = SettingKeys.coerce(SettingKeys.JOB_AUTO_UNLOCK_SCOPE, value) as? String ?: return@guard
+        prefs.edit().putString(SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key to v))
+        setOpt(SettingKeys.JOB_AUTO_UNLOCK_SCOPE.key, v)
+    }
+
+    fun setJobUnlockMaxSingle(value: Int) = guard {
+        val v = SettingKeys.coerce(SettingKeys.JOB_UNLOCK_MAX_SINGLE, value) as? Int ?: return@guard
+        prefs.edit().putInt(SettingKeys.JOB_UNLOCK_MAX_SINGLE.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_UNLOCK_MAX_SINGLE.key to v))
+        setOpt(SettingKeys.JOB_UNLOCK_MAX_SINGLE.key, v)
+    }
+
+    fun setJobUnlockMaxDaily(value: Int) = guard {
+        val v = SettingKeys.coerce(SettingKeys.JOB_UNLOCK_MAX_DAILY, value) as? Int ?: return@guard
+        prefs.edit().putInt(SettingKeys.JOB_UNLOCK_MAX_DAILY.key, v).apply()
+        touched()
+        Store.mergeSettingsLocal(ctx, mapOf(SettingKeys.JOB_UNLOCK_MAX_DAILY.key to v))
+        setOpt(SettingKeys.JOB_UNLOCK_MAX_DAILY.key, v)
     }
 
     /** 只冒险模式固定刷的冒险名（空=自动）：写 UI 存 + 走通用 setopt 通道让 QQ 侧立即生效。 */
@@ -118,6 +436,15 @@ class Backend(context: Context) {
         setOpt(KEY_ADV_ONLY_NAME, value)
     }
 
+    /** 最优调度需要冒险时固定派的冒险名（空=自动）：写 UI 存 + 走通用 setopt 通道让 QQ 侧立即生效。 */
+    val autoAdvName: String get() = prefs.getString(KEY_AUTO_ADV_NAME, "") ?: ""
+
+    fun setAutoAdvName(value: String) = guard {
+        prefs.edit().putString(KEY_AUTO_ADV_NAME, value).apply()
+        touched()
+        setOpt(KEY_AUTO_ADV_NAME, value)
+    }
+
     /** 冒险目录（与排班选冒险同一份，QQ 侧读到后回传主存）：给主页「刷哪个」拼选项。 */
     fun adventureCatalog(): List<io.github.juwanhwang.autoqqpet.pet.JobCatalog.AdventureTier> =
         io.github.juwanhwang.autoqqpet.pet.JobCatalog.decodeAdventures(
@@ -126,8 +453,9 @@ class Backend(context: Context) {
 
     /** 开启托管：先拉起 QQ（接收器是动态注册的，进程不在收不到），再下发，再起保活。 */
     fun startAuto() = guard {
-        prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, true).apply()
-        StatusStore.autoOn = true
+        prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, true).putBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, false).apply()
+        io.github.juwanhwang.autoqqpet.keepalive.StatusStore.offlineStopped = false
+        io.github.juwanhwang.autoqqpet.keepalive.StatusStore.autoOn = true
         touched()
         runCatching {
             ctx.packageManager.getLaunchIntentForPackage(QQ)
@@ -140,8 +468,9 @@ class Backend(context: Context) {
 
     fun stopAuto() {
         // 停止永远放行：哪怕协议改版尚未重新确认，也必须能把正在跑的托管关掉
-        prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, false).apply()
-        StatusStore.autoOn = false
+        prefs.edit().putBoolean(ModulePrefs.KEY_AUTO_ON, false).putBoolean(ModulePrefs.KEY_OFFLINE_STOPPED, false).apply()
+        io.github.juwanhwang.autoqqpet.keepalive.StatusStore.offlineStopped = false
+        io.github.juwanhwang.autoqqpet.keepalive.StatusStore.autoOn = false
         touched()
         send("autooff")
         KeepAliveService.refresh(ctx)
@@ -192,6 +521,7 @@ class Backend(context: Context) {
 
     /** 通用单选：写 prefs + 发 `action op=<值>`；action 为 [SETOPT] 时走通用通道。 */
     fun setChoice(key: String, value: String, action: String?) = guard {
+        if (key == KEY_MODE) recordPrevModeIfEnteringCareer(value)
         prefs.edit().putString(key, value).apply()
         touched()
         when (action) {
@@ -293,14 +623,23 @@ class Backend(context: Context) {
     /** 让 QQ 现读一次火花列表（结果经主存 friends_json 回来）。 */
     fun requestSparks() = send("sparks")
 
-    /** 排班：本地 + 主存（带待确认保护）+ QQ（带时间戳防乱序）三处一起写。 */
+    private val lastScheduleStamp = java.util.concurrent.atomic.AtomicLong(0L)
+
+    private fun nextScheduleStamp(): Long = lastScheduleStamp.updateAndGet { prev ->
+        maxOf(System.currentTimeMillis(), prev + 1L)
+    }
+
+    /** 排班：本地 + 主存 + QQ 三处一起写（同步 commit 防进程快杀分裂，广播附带单调戳防乱序，丢了也能靠主存自愈）。 */
     fun saveSchedule(model: Schedule) = guard {
         val text = Schedule.encode(model)
-        val stamp = System.currentTimeMillis()
-        prefs.edit().putString(Schedule.PREF_KEY, text).apply()
+        val stamp = nextScheduleStamp()
+        prefs.edit().putString(Schedule.PREF_KEY, text).commit()
         touched()
-        Store.mergeSettingsLocal(ctx, mapOf(Schedule.PREF_KEY to text), forceTouch = true)
-        send("schedule") { putExtra("json", text).putExtra("stamp", stamp) }
+        Store.mergeSettingsLocal(ctx, mapOf(Schedule.PREF_KEY to text), forceTouch = true, now = stamp)
+        send("schedule") {
+            putExtra("json", text)
+            putExtra("stamp", stamp)
+        }
     }
 
     /** 排班 JSON：本地副本优先，没存过再从主存的设置快照里找（QQ 重装后也能接回来）。 */
@@ -338,7 +677,9 @@ class Backend(context: Context) {
         const val QQ = "com.tencent.mobileqq"
         const val KEY_MODE = "adv_mode"
         const val KEY_ADV_ONLY_NAME = "adv_only_name"
+        const val KEY_AUTO_ADV_NAME = "auto_adv_name"
         const val KEY_AUTO_GOAL = "auto_goal"
+        const val KEY_PRESET_SCHEDULE = "preset_schedule"
         const val SETOPT = "setopt"
         const val KEY_ALERT_DISMISSED = "alert_dismissed"
         const val PROJECT_URL = io.github.juwanhwang.autoqqpet.ui.Attribution.PROJECT_URL

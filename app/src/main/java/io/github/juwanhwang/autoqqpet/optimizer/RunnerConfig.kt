@@ -17,6 +17,8 @@ data class RunnerConfig(
     val attrLossBudget: Int = 0,
     val staminaFloor: Int = 30,
     val cleanFloor: Int = 30,
+    /** 低心情自动穿插短冒险恢复阈值（0=关闭，默认 30；30 分钟内最多触发一次）。 */
+    val moodAdvFloor: Int = 30,
     /** 饱食不足马上喂（#23，默认关）：开时照顾检查的喂食目标是喂满（100），不是地板。 */
     val feedFullOn: Boolean = false,
     val maxStartRetry: Int = 3,
@@ -36,6 +38,8 @@ data class RunnerConfig(
     val adventureOnly: Boolean = false,
     /** 只冒险模式固定刷的冒险名（空=自动）；见 SettingKeys.ADV_ONLY_NAME。 */
     val adventureOnlyName: String = "",
+    /** 最优调度需要冒险时固定派的冒险名（空=自动按时薪选）；低心情恢复仍走短冒险。见 SettingKeys.AUTO_ADV_NAME。 */
+    val autoAdvName: String = "",
     /** 天色不对自动召回（模块派出的冒险都查，含排班；手动/外部故事不经派出路径，不查）。 */
     val weatherRecallOn: Boolean = true,
     /** 最优调度（adv_mode=auto）：自动挡走数学求解器，目标见 [autoGoal]。 */
@@ -53,6 +57,9 @@ data class RunnerConfig(
     val hireReminder: Boolean = false,
     val scheduleJson: String = "",
     val scheduleMode: Boolean = false,
+    /** 最优排班（adv_mode=preset）：直接执行内置低风控预设排班，方案见 [presetSchedule]。 */
+    val presetMode: Boolean = false,
+    val presetSchedule: String = io.github.juwanhwang.autoqqpet.pet.Schedule.PRESET_GOLD_SAFE,
     val pkOn: Boolean = true,
     val pkMaxPerDay: Int = 10,
     val settleViewOn: Boolean = true,
@@ -128,9 +135,39 @@ data class RunnerConfig(
     val nightPauseEndMin: Int = PauseGate.DEFAULT_END_MIN,
     /** 类人随机防风控：任务间隔随机尾延 + 夜间暂停每日随机漂移。 */
     val humanJitterOn: Boolean = true,
+    /** 开职业模式（adv_mode=career）：按职业树冲刺三隐藏与万象宗师。 */
+    val careerMode: Boolean = false,
+    /** 开职业冲刺目标（hidden / master / all_in_one）。 */
+    val careerTarget: CareerPlanner.CareerTarget = CareerPlanner.CareerTarget.ALL_IN_ONE,
+    /** 开完职业后的动作（prev / preset / auto / only / custom / notify）。 */
+    val careerAfterDone: String = "prev",
+    /** 进入开职业前所使用的模式（供 careerAfterDone=prev 切回）。 */
+    val careerPrevMode: String = "auto",
+    /** 仅三隐藏一层生效：过了学习停课线但金币足够时是否强推最短目标属性课。 */
+    val careerHiddenPushTired: Boolean = false,
+    /** 职业树自动解锁总开关（默认关，防止未授权花金币）。 */
+    val jobAutoUnlockOn: Boolean = false,
+    /** 自动解锁范围：target=仅当前开职业冲刺目标；all=全模式自动解锁 1~4 层与万象宗师。 */
+    val jobAutoUnlockScope: String = JobAutoUnlocker.SCOPE_TARGET,
+    /** 单次自动解锁允许消耗的最高金币数（0=不限，仍受金币预留保护）。 */
+    val jobUnlockMaxSingle: Int = 0,
+    /** 每日自动解锁累计允许消耗的最高金币数（0=不限，跨天清零）。 */
+    val jobUnlockMaxDaily: Int = 0,
 ) {
-    /** 任务模式原文（mix/work/only/custom）。 */
-    val mode: String get() = when { adventureOnly -> "only"; scheduleMode -> "custom"; solverMode -> "auto"; workFirst -> "work"; else -> "mix" }
+    /** 任务模式原文（preset/auto/career/mix/work/only/custom）。 */
+    val mode: String get() = when {
+        presetMode -> "preset"
+        careerMode -> "career"
+        adventureOnly -> "only"
+        scheduleMode -> "custom"
+        solverMode -> "auto"
+        workFirst -> "work"
+        else -> "mix"
+    }
+
+    /** 是否应由结算后/定时杂事触发职业树自动解锁。 */
+    fun shouldRunPeriodicJobUnlock(): Boolean =
+        jobAutoUnlockOn && (jobAutoUnlockScope == JobAutoUnlocker.SCOPE_ALL || careerMode)
 
     companion object {
         fun attrOf(name: String): Attr = when (name) { "智力" -> Attr.INTEL; "魅力" -> Attr.CHARM; else -> Attr.STRENGTH }
@@ -145,6 +182,7 @@ data class RunnerConfig(
                 attrLossBudget = K.int(sp, K.ATTR_LOSS_BUDGET),
                 staminaFloor = K.int(sp, K.STAMINA_FLOOR),
                 cleanFloor = K.int(sp, K.CLEAN_FLOOR),
+                moodAdvFloor = K.int(sp, K.MOOD_ADV_FLOOR),
                 feedFullOn = K.bool(sp, K.FEED_FULL_ON),
                 adventureMaxPerDay = K.int(sp, K.ADV_MAX),
                 recallEnabled = K.bool(sp, K.RECALL_ON),
@@ -155,6 +193,7 @@ data class RunnerConfig(
                 autoBuySupplies = K.bool(sp, K.AUTO_BUY),
                 adventureOnly = mode == "only",
                 adventureOnlyName = K.string(sp, K.ADV_ONLY_NAME),
+                autoAdvName = K.string(sp, K.AUTO_ADV_NAME),
                 weatherRecallOn = K.bool(sp, K.ADV_WEATHER_RECALL_ON),
                 solverMode = mode == "auto",
                 autoGoal = when (K.string(sp, K.AUTO_GOAL)) { "gold" -> AutoGoal.GOLD; "points" -> AutoGoal.POINTS; else -> AutoGoal.ATTR },
@@ -167,6 +206,8 @@ data class RunnerConfig(
                 hireReminder = K.bool(sp, K.HIRE_ALERT_ON),
                 scheduleJson = K.string(sp, K.SCHEDULE_JSON),
                 scheduleMode = mode == "custom",
+                presetMode = mode == "preset",
+                presetSchedule = K.string(sp, K.PRESET_SCHEDULE),
                 pkOn = K.bool(sp, K.PK_ON),
                 pkMaxPerDay = K.int(sp, K.PK_MAX),
                 settleViewOn = K.bool(sp, K.SETTLE_VIEW_ON),
@@ -223,14 +264,25 @@ data class RunnerConfig(
                 nightPauseStartMin = K.int(sp, K.NIGHT_PAUSE_START),
                 nightPauseEndMin = K.int(sp, K.NIGHT_PAUSE_END),
                 humanJitterOn = K.bool(sp, K.HUMAN_JITTER_ON),
+                careerMode = mode == "career",
+                careerTarget = CareerPlanner.CareerTarget.of(K.string(sp, K.CAREER_TARGET)),
+                careerAfterDone = K.string(sp, K.CAREER_AFTER_DONE),
+                careerPrevMode = K.string(sp, K.CAREER_PREV_MODE),
+                careerHiddenPushTired = K.bool(sp, K.CAREER_HIDDEN_PUSH_TIRED),
+                jobAutoUnlockOn = K.bool(sp, K.JOB_AUTO_UNLOCK_ON),
+                jobAutoUnlockScope = K.string(sp, K.JOB_AUTO_UNLOCK_SCOPE),
+                jobUnlockMaxSingle = K.int(sp, K.JOB_UNLOCK_MAX_SINGLE),
+                jobUnlockMaxDaily = K.int(sp, K.JOB_UNLOCK_MAX_DAILY),
             )
         }
     }
 
     /** 一行人读摘要（启动日志/诊断）。 */
     fun summary(): String =
-        "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode 打工方向=${if (workCareerType > 0) "type=$workCareerType" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
+        "目标=${if (balancedStudy) "均衡" else targetAttr.toString()} 模式=$mode${if (solverMode && autoAdvName.isNotBlank()) " 最优冒险=$autoAdvName" else ""} 打工方向=${if (workCareerType > 0) "type=$workCareerType" else "自动"} 预留=$goldReserve 地板=$staminaFloor/$cleanFloor " +
             "召回=${if (recallEnabled) recallMode else "关"}${if (recallExternalOn) "+外部" else ""} 雇佣=${if (!autoHireFriend) "关" else if (hireMaxPerDay < 0) "开·不限" else "开≤$hireMaxPerDay 次/天"} PK=${if (pkOn) "≤$pkMaxPerDay/天" else "关"} " +
             "结算明细=$settleViewOn 实收校准=$learnRewardsOn 信箱=${if (mailClaimOn) "领" else if (mailCheckOn) "提醒" else "关"} 签到=$checkinFoodOn 福袋=$coinBagOn SVIP礼包=$svipGiftOn 日记点赞=$diaryLikeOn 每日道具=$dailyItemOn 广告福利=$adGiftOn 结算广告=$adCoinOn 打工道具=$workItemOn 学习道具=$studyItemOn 代照顾=$friendCareOn 一键照顾=$friendOneClickOn " +
-            "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 群友=${if (groupOn) "开(踩=$groupPokeOn PK=$groupPkOn 袋=$groupCoinBagOn 照=$groupCareOn 雇=$groupHireOn)" else "关"} 疲劳策略=$fatiguePolicy 随机抖动=$humanJitterOn 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$hiredPollOn 鼓励=${encourageTimes}次/趟"
+            "火花=${if (sparkOn) "全部好友 ${sparkPerRound}人/轮" + (if (sparkMaxPerDay > 0) " ≤$sparkMaxPerDay/天" else "") else "关"} 摸好友=${if (patOn) (if (patSparkOnly) "只摸火花好友" else "全部好友") else "关"} 回踩=$sparkReturnOn PK余量=$pkMarginPct% 查被雇=$hiredPollOn 鼓励=${encourageTimes}次/趟 " +
+            "开职业=${careerTarget.key}/${careerAfterDone}/${careerPrevMode}${if (careerHiddenPushTired) "/疲惫强推" else ""} " +
+            "职业自动解锁=${if (!jobAutoUnlockOn) "关" else "$jobAutoUnlockScope(单≤$jobUnlockMaxSingle/日≤$jobUnlockMaxDaily)"}"
 }

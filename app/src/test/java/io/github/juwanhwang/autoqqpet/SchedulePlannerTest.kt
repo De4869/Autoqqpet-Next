@@ -351,4 +351,167 @@ class SchedulePlannerTest {
         assertTrue(legacy.steps.single().enabled)
         assertTrue(legacy.usable)
     }
+
+    @Test fun presetTemplatesOrderAndPostFatigueFortyFiveMinWork() {
+        val specs = Schedule.templateSpecs()
+        val names = specs.map { it.name }
+        assertTrue("最优预设模板应排在前面", names.indexOf("金币优先·最优排班") == 0)
+        assertTrue(names.indexOf("工分优先·最优排班") < names.indexOf("打工为主"))
+        assertTrue(names.indexOf("属性优先·速冲版") < names.indexOf("打工为主"))
+        assertTrue(names.indexOf("属性优先·自给版") < names.indexOf("打工为主"))
+        assertTrue("原有模板需保留在后面", names.takeLast(3) == listOf("打工为主", "学习为主", "学工与冒险轮换"))
+
+        // 所有预设模板编解码往返无损
+        specs.forEach { spec ->
+            assertEquals("模板 ${spec.name} 编解码应无损", spec.schedule, Schedule.parse(Schedule.encode(spec.schedule)))
+        }
+
+        // 主页干活方式顺序：最优排班、最优调度、开职业、只冒险、排班
+        assertEquals(
+            listOf("preset", "auto", "career", "only", "custom"),
+            io.github.juwanhwang.autoqqpet.ui.Copy.homeModes.map { it.key },
+        )
+
+        // 最优排班属性控制：力量/智力/魅力按用户所选精确匹配，均衡按 StudyRotation 顺序轮转
+        val multiAttrCourses = listOf(
+            CourseInfo("武术身法课", 6132003, Attr.STRENGTH, 24, 114, 15, 6, 30, 1800, true),
+            CourseInfo("力量觉醒课", 6132004, Attr.STRENGTH, 60, 342, 30, 12, 90, 5400, true),
+            CourseInfo("爪爪算法课", 6132005, Attr.INTEL, 24, 114, 15, 6, 30, 1800, true),
+            CourseInfo("梦境编剧课", 6132002, Attr.INTEL, 60, 342, 30, 12, 90, 5400, true),
+            CourseInfo("魅力穿搭课", 6132001, Attr.CHARM, 24, 114, 15, 6, 30, 1800, true),
+            CourseInfo("舞台导演课", 6132006, Attr.CHARM, 60, 342, 30, 12, 90, 5400, true),
+        )
+        val multiSnap = Snapshot(2000, 80, 80, 0, multiAttrCourses, emptyList(), 10, 10, adventures = listOf(walk))
+        val intelPreset = Schedule.presetSchedule(Schedule.PRESET_ATTR_FAST, studyAttr = "智力")
+        assertEquals("爪爪算法课", planner.decide(intelPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
+        val charmPreset = Schedule.presetSchedule(Schedule.PRESET_ATTR_FAST, studyAttr = "魅力")
+        assertEquals("魅力穿搭课", planner.decide(charmPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
+        val balancedPreset = Schedule.presetSchedule(Schedule.PRESET_ATTR_FAST, studyAttr = "均衡")
+        val rotPlanner = SchedulePlanner(DayPlanner(Attr.STRENGTH, studyAttrOrder = listOf(Attr.CHARM, Attr.STRENGTH, Attr.INTEL)))
+        assertEquals("魅力穿搭课", rotPlanner.decide(balancedPreset, 0, { 0 to 0 }, multiSnap).decision.detail)
+
+        // 模拟真实岗位与课程目录，验证「金币优先·最优档」前 8h 自动跑最高时薪档、满 8h 疲劳后切 45 分钟打工
+        val jobs = listOf(
+            JobInfo("编织安眠美梦", 6, 6463201, 95, true, 10, 5, 2, 10, 600, 10, true),
+            JobInfo("修补破碎梦境", 6, 6463202, 389, true, 54, 10, 4, 45, 2700, 54, true),
+            JobInfo("梦域修补值夜", 6, 6463203, 520, true, 96, 25, 8, 120, 7200, 96, true),
+            JobInfo("潜入深海梦域", 6, 6463204, 780, true, 156, 40, 16, 240, 14400, 156, true),
+        )
+        val courses = listOf(
+            CourseInfo("爪爪算法课", 6132005, Attr.INTEL, 24, 114, 15, 6, 30, 1800, true),
+            CourseInfo("梦境编剧课", 6132002, Attr.INTEL, 60, 342, 30, 12, 90, 5400, true),
+        )
+        val goldTpl = specs.first { it.name == "金币优先·最优排班" }.schedule
+        val freshSnap = Snapshot(2000, 80, 80, 0, courses, jobs, 10, 10, adventures = listOf(walk))
+
+        val r1 = planner.decide(goldTpl, 0, { 0 to 0 }, freshSnap)
+        assertEquals(Kind.WORK, r1.decision.kind)
+        // dur=0 自动按综合时薪（金币+工分）挑选当前最优档位（45 分钟档工分+金币综合时薪最高）
+        assertEquals("修补破碎梦境", r1.decision.detail)
+
+        // 满 8 小时且 studyWorkTired=true 后，必须顺畅转入 45 分钟打工（不再切 4h 慢工），不被疲劳拦停
+        val tiredSnap = freshSnap.copy(fatigueMin = 480, studyWorkTired = true)
+        val r3 = planner.decide(goldTpl, 0, { st -> Schedule.presetProgress(st, 0 to 0, totalFatigueMin = 480) }, tiredSnap)
+        assertEquals(Kind.WORK, r3.decision.kind)
+        assertEquals("修补破碎梦境", r3.decision.detail)
+        assertEquals(1, r3.cursor)
+
+        // 「属性优先·速冲版」满 8h 疲劳后不再交全额学费，自动转 45 分钟打工
+        val attrTpl = specs.first { it.name == "属性优先·速冲版" }.schedule
+        val ra1 = planner.decide(attrTpl, 0, { 0 to 0 }, freshSnap)
+        assertEquals(Kind.STUDY, ra1.decision.kind)
+        assertEquals("爪爪算法课", ra1.decision.detail)
+
+        val ra3 = planner.decide(attrTpl, 0, { st -> Schedule.presetProgress(st, 0 to 0, totalFatigueMin = 480) }, tiredSnap)
+        assertEquals(Kind.WORK, ra3.decision.kind)
+        assertEquals("修补破碎梦境", ra3.decision.detail)
+
+        // 高阶学院（进修 45m/135m 课，无 30m/90m 课）自动挑最合适课程，不因时长不匹配跳过
+        val advancedCourses = listOf(
+            CourseInfo("巨星自我修养", 6142001, Attr.CHARM, 32, 162, 15, 10, 45, 2700, true),
+            CourseInfo("云顶夏令营", 6142002, Attr.CHARM, 80, 486, 33, 28, 135, 8100, true),
+        )
+        val advSnap = Snapshot(2000, 80, 80, 0, advancedCourses, jobs, 10, 10, adventures = listOf(walk))
+        val advFast = Schedule.presetSchedule(Schedule.PRESET_ATTR_FAST, studyAttr = "魅力")
+        val advFastRes = planner.decide(advFast, 0, { 0 to 0 }, advSnap)
+        assertEquals(Kind.STUDY, advFastRes.decision.kind)
+        assertEquals("巨星自我修养", advFastRes.decision.detail)
+        assertEquals(0, advFastRes.cursor)
+
+        val advSelf = Schedule.presetSchedule(Schedule.PRESET_ATTR_SELF, studyAttr = "魅力")
+        val advSelfRes = planner.decide(advSelf, 0, { st -> if (st.id == "s1") 4 to 180 else 0 to 0 }, advSnap)
+        assertEquals(Kind.STUDY, advSelfRes.decision.kind)
+        assertEquals("巨星自我修养", advSelfRes.decision.detail)
+        assertEquals(1, advSelfRes.cursor)
+
+        // 中途切进「最优排班」且当日总学工疲劳已满 480m：即使本方案自身步进度为 0，也应直接衔接 45 分钟打工，不再顶着疲劳上课
+        val switchedFatigued = planner.decide(
+            advFast, 0,
+            { st -> Schedule.presetProgress(st, 0 to 0, totalFatigueMin = 480) },
+            advSnap.copy(fatigueMin = 480, studyWorkTired = true),
+        )
+        assertEquals(Kind.WORK, switchedFatigued.decision.kind)
+        assertEquals("修补破碎梦境", switchedFatigued.decision.detail)
+        assertEquals(1, switchedFatigued.cursor)
+
+        // 未满 480m（例如 450m）时，工分优先仍留在前 8h 满档步（45m 档工分时薪最高）；满 480m 后转末尾 45m 步
+        val ptsTpl = Schedule.presetSchedule(Schedule.PRESET_POINTS_SAFE, workCareer = 6L)
+        val pts11th = planner.decide(
+            ptsTpl, 0,
+            { st -> Schedule.presetProgress(st, if (st.id == "p1") 10 to 450 else 0 to 0, totalFatigueMin = 450) },
+            freshSnap.copy(fatigueMin = 450),
+        )
+        assertEquals(Kind.WORK, pts11th.decision.kind)
+        assertEquals("修补破碎梦境", pts11th.decision.detail)
+        assertEquals(0, pts11th.cursor)
+
+        // 工分优先指定职业在当前账号不可用（目录中无 career=99）时，自动回退全职业横比，不 IDLE 停摆
+        val fallbackCareer = Schedule.resolvePresetCareer(Schedule.PRESET_POINTS_SAFE, preferredCareer = 99L, doableCareers = setOf(6L))
+        assertEquals(0L, fallbackCareer)
+        val fallbackPts = Schedule.presetSchedule(Schedule.PRESET_POINTS_SAFE, workCareer = fallbackCareer)
+        val fallbackRes = planner.decide(fallbackPts, 0, { 0 to 0 }, freshSnap)
+        assertEquals(Kind.WORK, fallbackRes.decision.kind)
+        assertEquals("修补破碎梦境", fallbackRes.decision.detail)
+
+        // GOLD_BELOW 前置护栏：attr_fast 金币 800（虽高于 goldReserve 300 + 学费 162，但低于 1000）应提前切打工回血
+        val lowGoldSnap = advSnap.copy(gold = 800)
+        val lowGoldRes = planner.decide(advFast, 0, { 0 to 0 }, lowGoldSnap)
+        assertEquals(Kind.WORK, lowGoldRes.decision.kind)
+        // 金币恢复到 1200 后恢复上课
+        val okGoldRes = planner.decide(advFast, 0, { 0 to 0 }, advSnap.copy(gold = 1200))
+        assertEquals(Kind.STUDY, okGoldRes.decision.kind)
+        assertEquals("巨星自我修养", okGoldRes.decision.detail)
+    }
+
+    @Test fun presetMidnightCutoffStepsDownAndRefusesOversizedTasks() {
+        val jobs = listOf(
+            JobInfo("编织安眠美梦", 6, 6463201, 95, true, 10, 5, 2, 10, 600, 10, true),
+            JobInfo("修补破碎梦境", 6, 6463202, 389, true, 54, 10, 4, 45, 2700, 54, true),
+            JobInfo("梦域修补值夜", 6, 6463203, 520, true, 96, 25, 8, 120, 7200, 96, true),
+            JobInfo("潜入深海梦域", 6, 6463204, 780, true, 156, 40, 16, 240, 14400, 156, true),
+        )
+        val freshSnap = Snapshot(2000, 80, 80, 0, emptyList(), jobs, 10, 10, adventures = listOf(walk))
+        val work4h = Schedule.presetSchedule(Schedule.PRESET_WORK_4H)
+
+        // 22:00 仅剩 115 分钟（< 240m）：即使是 4h 佛系挂机也不开 240m/120m，自动降档到 45m
+        val at22 = planner.decide(work4h, 0, { 0 to 0 }, freshSnap, maxDurationMin = 115)
+        assertEquals(Kind.WORK, at22.decision.kind)
+        assertEquals("修补破碎梦境", at22.decision.detail)
+
+        // 23:30 仅剩 25 分钟（< 45m）：疲劳后的 45m 步也自动降档到 10m，不跨零点
+        val tiredGold = Schedule.presetSchedule(Schedule.PRESET_GOLD_SAFE)
+        val at2330 = planner.decide(
+            tiredGold, 0,
+            { st -> Schedule.presetProgress(st, 0 to 0, totalFatigueMin = 480) },
+            freshSnap.copy(fatigueMin = 480, studyWorkTired = true),
+            maxDurationMin = 25,
+        )
+        assertEquals(Kind.WORK, at2330.decision.kind)
+        assertEquals("编织安眠美梦", at2330.decision.detail)
+
+        // 23:55 仅剩 0 分钟（< 10m）：无任何岗位可在零点前完成，干净拦截（NO_SUCH_SUB → IDLE）
+        val at2355 = planner.decide(work4h, 0, { 0 to 0 }, freshSnap, maxDurationMin = 0)
+        assertEquals(Kind.IDLE, at2355.decision.kind)
+        assertEquals(BlockReason.NO_SUCH_SUB, at2355.blocked)
+    }
 }

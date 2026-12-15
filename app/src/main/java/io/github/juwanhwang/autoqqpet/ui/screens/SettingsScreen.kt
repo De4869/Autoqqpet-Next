@@ -5,9 +5,11 @@ import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import io.github.juwanhwang.autoqqpet.store.SettingsBackup
+import io.github.juwanhwang.autoqqpet.ui.UpdateChecker
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.launch
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -42,8 +44,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import io.github.juwanhwang.autoqqpet.ui.UpdateChecker
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -102,6 +102,7 @@ private sealed class SheetReq {
     data class NumberSheet(val s: NumberSetting) : SheetReq()
     data class Friends(val which: String) : SheetReq()
     data object Groups : SheetReq()
+    data object FatigueAlign : SheetReq()
 }
 
 /**
@@ -181,6 +182,9 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
                 backend.requestGroups()
                 sheet = SheetReq.Groups
             }
+            override fun openFatigueAlign() {
+                sheet = SheetReq.FatigueAlign
+            }
             override fun exportBackup() {
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                 runCatching { exportLauncher.launch("autoqqpet-backup-$stamp.json") }
@@ -205,12 +209,13 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
                     }
                 }
             }
+            override val today get() = live.snapshot.today
             override fun note(text: String) = toast.show(text)
         }
     }
     // 行的“数据版本”：偏好版本（可观察，见 Backend.prefsVersion）+ 跨进程数据版本 + 本页 bump。
     // 作为 SettingRow 的入参传下去——入参变了行就不会被 strong skipping 跳过（v2.1.1 开关不立即切换的根因）。
-    val rowVersion = live.backend.observe() + version + bump
+    val rowVersion = live.backend.observe() + version + bump + (live.backend.alignFatigueStatus?.hashCode() ?: 0)
 
     // 主页提醒条“去设置 · 某组”：滚到那一组的标题（page_title 占第 0 项，之后每组 标签+卡片 两项）
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -219,7 +224,11 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
         val g = anchor ?: return@LaunchedEffect
         val visible = Group.entries.filter { gr -> SettingsRegistry.all.any { it.group == gr && it.visible(env) } }
         val pos = visible.indexOf(g)
-        if (pos >= 0) runCatching { listState.animateScrollToItem(2 + pos * 2) }   // 0=页标题、1=搜索框，之后每组两项
+        if (pos >= 0) {
+            val preceding = visible.take(pos)
+            val index = 2 + preceding.size + preceding.count { it != Group.MANUAL }
+            runCatching { listState.animateScrollToItem(index) }
+        }
         io.github.juwanhwang.autoqqpet.ui.SettingsAnchor.pending = null
     }
 
@@ -234,7 +243,7 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
                 }
                 if (rows.isEmpty()) return@forEach
                 anyMatch = true
-                item(key = "g_" + group.name) { SectionLabel(group.title) }
+                if (group != Group.MANUAL) item(key = "g_" + group.name) { SectionLabel(group.title) }
                 // key 带上数据版本：LazyColumn 的 item 内容不会随外层入参自动重组（2026-10-16 实测：
                 // bump/dataVersion 变了，行内的副标题仍是旧值——名单改完不刷新就是它）。版本一变整卡重建。
                 item(key = "c_" + group.name + "#" + rowVersion) {
@@ -265,7 +274,7 @@ fun SettingsScreen(live: LiveState, onBack: () -> Unit, onOpen: (Route) -> Unit)
         AevumDialogHost(dialog) { dialog = null }
     }
 
-    SettingsSheets(sheet, env, close = { sheet = null }, note = { toast.show(it) }, changed = { bump++ })
+    SettingsSheets(sheet, env, live, close = { sheet = null }, note = { toast.show(it) }, changed = { bump++ })
 }
 
 /** 设置搜索框：样式与名单面板里的搜索框一致（sunken 底 + 搜索图标 + 有内容时给清空）。 */
@@ -313,7 +322,7 @@ private fun SearchBar(query: String, onQuery: (String) -> Unit) {
 }
 
 @Composable
-private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, close: () -> Unit, note: (String) -> Unit, changed: () -> Unit) {
+private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, live: LiveState? = null, close: () -> Unit, note: (String) -> Unit, changed: () -> Unit) {
     when (req) {
         is SheetReq.ChoiceSheet -> OptionSheet(
             title = req.s.title,
@@ -357,6 +366,33 @@ private fun SettingsSheets(req: SheetReq?, env: SettingsEnv, close: () -> Unit, 
             env.backend.setGroupList(codes)
             note(if (codes.isEmpty()) "已清空目标宠物群" else "已保存 ${codes.size} 个目标宠物群")
             changed()
+        }
+        is SheetReq.FatigueAlign -> {
+            val t = env.today
+            val planning = t?.planningStudyWorkMinutes?.takeIf { it >= 0 } ?: (t?.studyWorkMinutes ?: 0)
+            val done = t?.studyWorkMinutes ?: 0
+            AlignFatigueSheet(
+                planningMin = planning,
+                doneMin = done,
+                tired = t?.tired == true,
+                onDismiss = { close() },
+                onAutoAlign = {
+                    close()
+                    env.backend.alignFatigue(-1) { msg ->
+                        live?.refresh()
+                        note(msg)
+                        changed()
+                    }
+                },
+                onSetExact = { mins ->
+                    close()
+                    env.backend.alignFatigue(mins) { msg ->
+                        live?.refresh()
+                        note(msg)
+                        changed()
+                    }
+                },
+            )
         }
         null -> Unit
     }

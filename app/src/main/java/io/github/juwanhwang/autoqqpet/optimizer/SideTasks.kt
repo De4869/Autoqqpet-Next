@@ -26,7 +26,9 @@ class SideTasks(
     private val view: RunnerView,
     private val alerts: Alerts,
     private val log: (String) -> Unit,
+    private val jobUnlocker: JobAutoUnlocker? = null,
     private val writeBanCooling: () -> Boolean = { false },
+    private val onJobUnlocked: (JobAutoUnlocker.RunReport) -> Unit = {},
 ) {
     companion object {
         private const val MAIL_EVERY_MS = 6 * 3600_000L
@@ -39,27 +41,42 @@ class SideTasks(
         /** 火花每轮间隔：每轮只踩 [RunnerConfig.sparkPerRound] 人，5 分钟一轮 ≈ 每小时 72 人（默认 6/轮），上千好友一天内踩完。 */
         private const val SPARK_EVERY_MS = 5 * 60_000L
         private const val SPARK_TONIGHT_EVERY_MS = 30 * 60_000L
+        /** 跨模式职业树自动解锁周期兜底检查间隔（8 分钟）。 */
+        internal const val JOB_UNLOCK_EVERY_MS = 8 * 60_000L
         const val KEY_TONIGHT_SENT = "spark-tonight-sent"
         const val KEY_TONIGHT_CHECKED = "spark-tonight-checked"
         const val KEY_TONIGHT_NODATA = "spark-tonight-nodata"
         /** 日记点赞每天给最近几天点赞（服务器会忽略已点的，多给几天兜住漏跑）。 */
         private const val DIARY_LIKE_TAIL = 3
         private val last = HashMap<String, Long>()   // 跨 runner 重建保留（companion）
+        private val nextDue = HashMap<String, Long>() // 每类杂事加随机漂移后的下次到点时刻
         @Volatile private var lastNoticeAt = 0L
         /** 今晚火花提醒槽里挂着的事件键（跨 runner 重建保留）。 */
         @Volatile private var tonightKey: String? = null
 
         @Synchronized
         private fun due(key: String, everyMs: Long, now: Long = System.currentTimeMillis()): Boolean {
-            val t = last[key] ?: 0L
-            if (now - t < everyMs) return false
+            val next = nextDue[key] ?: 0L
+            if (next > 0L && now < next) return false
             last[key] = now
+            nextDue[key] = now + everyMs + HumanJitter.forInterval(everyMs)
             return true
         }
 
         /** 离下一次到点还有多久：没扫过（lastMs<=0）算马上到点；已过点算 0。纯函数，单测覆盖。 */
         internal fun waitUntil(lastMs: Long, everyMs: Long, now: Long): Long =
             if (lastMs <= 0L) 0L else (lastMs + everyMs - now).coerceAtLeast(0L)
+
+        @Synchronized
+        internal fun resetDueForTest(key: String? = null) {
+            if (key == null) {
+                last.clear()
+                nextDue.clear()
+            } else {
+                last.remove(key)
+                nextDue.remove(key)
+            }
+        }
     }
 
     /**
@@ -70,33 +87,71 @@ class SideTasks(
         if (!config.coinBagOn || friends == null || writeBanCooling()) return Long.MAX_VALUE
         val cap = config.coinBagMaxPerDay
         if (cap > 0 && daily.count("coinbag") >= cap) return Long.MAX_VALUE
+        val next = nextDue["coinbag"] ?: 0L
+        if (next > 0L) return (next - now).coerceAtLeast(0L)
         val every = config.coinBagEveryMin.coerceAtLeast(1) * 60_000L
         return waitUntil(last["coinbag"] ?: 0L, every, now)
     }
 
-    /** 跑一轮到点的杂事；返回做了什么（日志/状态用）。 */
+    /**
+     * 离下一次火花自动踩还有多久（主循环拿它把唤醒对齐到火花节拍，避免福袋关/领满或长任务时
+     * 200~500 好友踩到一半失去唤醒源、最后 100 多个当天踩不完）。
+     * 没开火花 / 好友通道不在 / 已达每日上限 / 今日已全部踩完 → 返回 [Long.MAX_VALUE]（零多余唤醒）。
+     */
+    fun sparkWaitMs(now: Long = System.currentTimeMillis()): Long {
+        val f = friends ?: return Long.MAX_VALUE
+        if (!config.sparkOn || writeBanCooling()) return Long.MAX_VALUE
+        if (!f.hasRemainingDailySparkTargets(config.sparkOn, config.sparkMaxPerDay, now)) return Long.MAX_VALUE
+        val intervalWait = run {
+            val next = nextDue["spark"] ?: 0L
+            if (next > 0L) (next - now).coerceAtLeast(0L)
+            else waitUntil(last["spark"] ?: 0L, SPARK_EVERY_MS, now)
+        }
+        val backoffWait = f.sparkBackoffWaitMs(now)
+        return maxOf(intervalWait, backoffWait)
+    }
+
+    private val freebies = DailyFreebies(daily)
+    private val defaultJobUnlocker: JobAutoUnlocker by lazy {
+        JobAutoUnlocker(
+            gateway = service.jobTree,
+            store = daily,
+            readCoins = {
+                PetResult.read { service.readValues() }.getOrNull()?.let { v ->
+                    view.noteValues(v)
+                    daily.noteGold(v.gold.toInt())
+                    v.gold.toLong()
+                }
+            },
+            onCatalogChanged = { reason -> CatalogReader.invalidate(reason) },
+            log = log,
+        )
+    }
+
+    /** 跑一轮到点的杂事；返回做了什么（日志/状态用）。写封禁冷却期间跳过所有写操作，只保留只读同步。 */
     fun runDue(): List<String> {
         val done = ArrayList<String>()
+        val writingAllowed = !writeBanCooling()
         fun step(on: Boolean, block: () -> String?) { if (on) runCatching { block()?.let { done += it } }.onFailure { log("🧹 杂事出错：${it.message}") } }
-        fun writeAllowed(): Boolean = !writeBanCooling()
-        step(writeAllowed() && config.checkinFoodOn && daily.count("checkin_try") == 0) { checkin() }
-        step(writeAllowed() && config.svipGiftOn && daily.count("svip_try") == 0) { svipGift() }
-        step(writeAllowed() && config.diaryLikeOn && daily.count("diary_like_try") == 0) { diaryLike() }
-        step(writeAllowed() && config.dailyItemOn && daily.count("daily_item_try") == 0) { dailyItem() }
-        step(writeAllowed() && config.adGiftOn && daily.count("ad_gift_try") == 0) { adGift() }
-        step(writeAllowed() && (config.mailClaimOn || config.mailCheckOn) && due("mail", MAIL_EVERY_MS) && mailDue()) { mail() }
+        step(writingAllowed && config.checkinFoodOn) { freebies.claim(service, DailyFreebies.Reward.FOOD, manual = false) }
+        step(writingAllowed && config.svipGiftOn && daily.count("svip_try") == 0) { svipGift() }
+        step(writingAllowed && config.diaryLikeOn && daily.count("diary_like_try") == 0) { diaryLike() }
+        step(writingAllowed && config.dailyItemOn) { freebies.claim(service, DailyFreebies.Reward.ITEM, manual = false) }
+        step(writingAllowed && config.adGiftOn && daily.count("ad_gift_try") == 0) { adGift() }
+        step(writingAllowed && (config.mailClaimOn || config.mailCheckOn) && due("mail", MAIL_EVERY_MS) && mailDue()) { mail() }
         step(config.attrReadOn && due("attrs", READ_EVERY_MS)) { readAttrs() }
         step(config.expReadOn && due("exp", READ_EVERY_MS)) { readExp() }
         step(config.hiredPollOn && due("notice", NOTICE_EVERY_MS)) { pollHired() }
+        step(writingAllowed && config.shouldRunPeriodicJobUnlock() && due("job_unlock", JOB_UNLOCK_EVERY_MS)) { runJobUnlock() }
         val f = friends
         if (f != null) {
             step((config.sparkOn || config.sparkRemindOn || (config.patOn && config.patSparkOnly)) && due("sparklist", SPARK_LIST_EVERY_MS)) { sparkList(f) }
-            step(writeAllowed() && (config.sparkOn || config.sparkReturnOn) && due("spark", SPARK_EVERY_MS)) {
+            step(writingAllowed && (config.sparkOn || config.sparkReturnOn) && due("spark", SPARK_EVERY_MS)) {
                 val n = f.sparkRound(config.sparkPerRound, config.sparkMaxPerDay, config.sparkReturnOn, f.cachedSparks(), dailyOn = config.sparkOn)
                 view.sparkProgress = SparkPolicy.progress(f.sparkRosterCached(), f.sparkRosterCached().filter { !f.sparkAllows(it) }.toSet(), f.pokedToday(), f.selfUinOrEmpty())
                 if (n > 0) "踩踩 $n 人" else null
             }
-            step(writeAllowed() && config.patOn && due("pat", SPARK_EVERY_MS)) {
+            step(writingAllowed && config.patOn && due("pat", SPARK_EVERY_MS)) {
                 val sparks = f.cachedSparks()
                 if (config.patSparkOnly && sparks.isEmpty()) null   // 火花快照还没有：sparklist 步骤会刷（3 小时节流）
                 else {
@@ -105,16 +160,21 @@ class SideTasks(
                 }
             }
             sparkTonightStep(f)
-            step(writeAllowed() && (config.friendCareOn || config.friendOneClickOn) && due("fcare", FRIEND_CARE_EVERY_MS)) {
-                val n = f.careRound(config.friendCareFloor, config.friendCareMaxPerDay, oneClick = config.friendOneClickOn && !config.friendCareOn,
-                    oneClickCap = config.friendOneClickMaxPerDay, push = config.feedPushOn, includeGroups = config.groupOn && config.groupCareOn)
+            step(writingAllowed && (config.friendCareOn || config.friendOneClickOn) && due("fcare", FRIEND_CARE_EVERY_MS)) {
+                val n = f.careRound(
+                    config.friendCareFloor, config.friendCareMaxPerDay,
+                    oneClick = config.friendOneClickOn && !config.friendCareOn,
+                    oneClickCap = config.friendOneClickMaxPerDay,
+                    push = config.feedPushOn,
+                    includeGroups = config.groupOn && config.groupCareOn,
+                )
                 if (n > 0) "代照顾好友 $n 次" else null
             }
-            step(writeAllowed() && config.coinBagOn && due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L)) {
+            step(writingAllowed && config.coinBagOn && due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L)) {
                 val n = f.coinBagRound(config.coinBagMaxPerDay, config.sparkPerRound, includeGroups = config.groupOn && config.groupCoinBagOn)
                 if (n > 0) "领福袋 $n 个" else null
             }
-            step(writeAllowed() && config.groupOn && config.groupPokeOn && due("grouppoke", SPARK_EVERY_MS)) {
+            step(writingAllowed && config.groupOn && config.groupPokeOn && due("gpoke", SPARK_EVERY_MS)) {
                 val n = f.groupPokeRound(config.sparkPerRound, config.groupPokeMaxPerDay)
                 if (n > 0) "群友踩踩 $n 人" else null
             }
@@ -167,27 +227,6 @@ class SideTasks(
         if (last > 0 && nowH - last < (MAIL_EVERY_MS / 3600_000L).toInt()) return false
         daily.setCount("mail-last-h", nowH)
         return true
-    }
-
-    /** 签到领食物：每天一次；回包 f1 = 领后库存，空回包 = 今天已领（交接 §9.7）。 */
-    fun checkin(): String? {
-        daily.increment("checkin_try")
-        val r = PetResult.write { service.inventory.claimCheckinFood() }
-        return when {
-            r is PetResult.Ok && r.value != null -> { daily.increment("checkin"); log("📅 签到领食物成功，饼干现有 ${r.value}"); "签到领食物" }
-            r is PetResult.Ok -> { log("📅 签到食物今天已领过（空回包）"); null }
-            else -> { log("📅 签到领食物未确认：${r.describe()}；明天再试"); null }
-        }
-    }
-
-    /** 每日免费学习道具（0x9e9c，2026-11-11 定案）：调用即领、幂等（已领回状态 2），每天一次。 */
-    fun dailyItem(): String? {
-        daily.increment("daily_item_try")
-        val r = PetResult.write { service.item.claimDaily() }
-        return when {
-            r is PetResult.Ok -> { daily.increment("daily_item"); log("🍼 每日学习道具：已领取（高钙奶，出门学习可用）"); "每日学习道具" }
-            else -> { log("🍼 每日学习道具领取未确认：${r.describe()}，明天再试"); null }
-        }
     }
 
     /**
@@ -261,6 +300,31 @@ class SideTasks(
         val r = PetResult.read { service.profile.attributes() }
         val a = r.getOrNull() ?: run { log("💪 读三属性失败：${r.describe()}"); return null }
         view.attrs = a; view.attrsAt = System.currentTimeMillis()
+        return null
+    }
+
+    /** 跨模式周期性职业树自动解锁检查（8 分钟节流；全模式 `scope=all` 或 `career` 模式生效）。 */
+    internal fun runJobUnlock(): String? {
+        if (!config.shouldRunPeriodicJobUnlock()) return null
+        val unlocker = jobUnlocker ?: defaultJobUnlocker
+        val report = unlocker.run(AutoRunner.buildJobUnlockPolicy(config))
+        report.latestTree?.attrs?.let { a ->
+            view.attrs = a
+            view.attrsAt = System.currentTimeMillis()
+        }
+        view.unlockSummary = CareerPlanner.UnlockSummary(
+            enabled = config.jobAutoUnlockOn,
+            scope = config.jobAutoUnlockScope,
+            todaySpent = daily.jobUnlockSpentToday(),
+            todayCount = daily.jobUnlockCountToday(),
+            pendingCount = daily.jobUnlockPending().size,
+            lastText = daily.lastJobUnlockText(),
+            lastAt = daily.lastJobUnlockAt(),
+        )
+        if (report.anyUnlocked) {
+            onJobUnlocked(report)
+            return "职业自动解锁 ${report.unlocked.joinToString("、") { it.name }}"
+        }
         return null
     }
 

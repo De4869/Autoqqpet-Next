@@ -36,8 +36,17 @@ object HostRuntime {
     private const val TAG = "Autoqqpet"
     const val SETTINGS = "autoqqpet_settings"
     const val ACTION_STATUS = "io.github.juwanhwang.autoqqpet.STATUS"
+    const val LOADER_ZYGISK = "zygisk"
+    const val LOADER_XPOSED = "xposed"
+
+    /** 当前注入模式（zygisk / xposed），随心跳快照上报给界面与诊断页。 */
+    @Volatile var loaderMode: String = LOADER_XPOSED
+
+    /** 模块 App 预置的打开主界面 PendingIntent（QQ 快捷入口用它绕过 HMA 与 Android 14+ BAL）。 */
+    @Volatile var openAppPendingIntent: android.app.PendingIntent? = null
 
     @Volatile var service: QQPetService? = null
+    @Volatile var profileLikeApi: io.github.juwanhwang.autoqqpet.pet.service.ProfileLikeApi? = null
     @Volatile var selfUin: String? = null
     @Volatile var policy: FriendPolicy? = null
     @Volatile var friends: FriendManager? = null
@@ -45,10 +54,71 @@ object HostRuntime {
     @Volatile var runner: AutoRunner? = null
     @Volatile var scheduler: Scheduler? = null
     @Volatile var autoEnabled = false
+    /** 因 QQ 多次请求失败自动停止托管（用户手动重新开启或手动暂停时清零）。 */
+    @Volatile var offlineStopped = false
 
     /** 跨 runner 重建保留的提醒与视图（重建只换配置，不该把提醒与最近读数清掉）。 */
     val alerts = Alerts()
     val view = RunnerView()
+    /** 每日分享全局防并发锁（手动操作与定时检查共用，避免并发双发）。 */
+    val dailyShareLock = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 好友名片赞全局防并发锁（手动与定时共用）。 */
+    val profileLikeLock = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 模式切换代号（每次手动/外部变更 adv_mode 递增，用于防开职业完成自动切挡误覆盖用户新模式）。 */
+    val modeEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val modeSwitchLock = Any()
+    /** QQ 侧设置读写与广播串行锁（[persist] 与 [SideStore.applySettings] 共用；严格作为 [modeSwitchLock] 内层锁防死锁）。 */
+    val settingsLock = Any()
+    @Volatile private var lastObservedMode: String? = null
+    /** 仅单测注入 Context 使用；生产环境恒为 null。 */
+    @Volatile internal var testContextOverride: Context? = null
+
+    /** 读取当前登录 QQ 号、SVIP 状态与好友列表快照（给 UI 勾选好友用）。 */
+    fun fetchProfileLikeFriendSnapshot(): io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot? {
+        val api = profileLikeApi ?: return null
+        if (!api.isLoggedIn()) return null
+        val uin = api.currentAccountUin() ?: return null
+        val svip = api.isSvip()
+        val merged = LinkedHashMap<String, io.github.juwanhwang.autoqqpet.pet.service.ProfileFriend>()
+        api.fetchAllFriends().forEach { merged[it.uin] = it }
+        // 若 QQNT 接口返回偏少或异常，顺手补齐宠物名册中已知好友（不覆盖已有备注名）
+        runCatching {
+            policy?.roster().orEmpty().forEach { (fuin, name) ->
+                if (fuin != uin && fuin.all(Char::isDigit) && fuin !in merged) {
+                    merged[fuin] = io.github.juwanhwang.autoqqpet.pet.service.ProfileFriend(fuin, name.ifBlank { fuin })
+                }
+            }
+        }
+        return io.github.juwanhwang.autoqqpet.optimizer.ProfileFriendSnapshot(
+            selfUin = uin,
+            svip = svip,
+            fetchedAt = System.currentTimeMillis(),
+            friends = merged.values.sortedBy { it.name.lowercase() },
+        )
+    }
+
+    /** 执行一轮好友名片赞（按当前登录 QQ 号取其专属名单；普通 10 赞 / SVIP 20 赞）。 */
+    fun runProfileLike(
+        manual: Boolean,
+        overrideTargetsJson: String? = null,
+        onProgress: (String) -> Unit = {},
+    ): io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeRunner.Result {
+        val api = profileLikeApi
+            ?: return io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeRunner.Result(
+                "", false, 0, 0, 0, 0, skipped = true, summary = "QQ 名片赞通道尚未就绪",
+            )
+        val targetsJson = overrideTargetsJson?.takeIf { it.isNotBlank() }
+            ?: settings()?.let { SettingKeys.string(it, SettingKeys.PROFILE_LIKE_TARGETS) }.orEmpty()
+        val nameLookup = runCatching {
+            api.fetchAllFriends().associate { it.uin to it.name }
+        }.getOrDefault(emptyMap())
+        val runner = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeRunner(
+            daily = daily,
+            client = io.github.juwanhwang.autoqqpet.optimizer.ProfileLikeRunner.clientOf(api),
+            inFlight = profileLikeLock,
+        )
+        return runner.run(targetsJson = targetsJson, manual = manual, nameLookup = nameLookup, onProgress = onProgress)
+    }
 
     const val ALERT_PREFS = "autoqqpet_alerts"
     private const val KEY_DISMISSED = "dismissed"
@@ -79,8 +149,9 @@ object HostRuntime {
     @Volatile private var lastCfgCheckAt = 0L
     private const val CFG_CHECK_EVERY_MS = 5 * 60_000L
 
-    /** 心跳线程每帧调：5 分钟一次。 */
+    /** 心跳线程每帧调：顺手按 2 分钟节流补拉一次主存设置（暂停/长任务期间也能同步未送达 UI 编辑），并每 5 分钟做一次配置自检。 */
     fun maybeCfgCheck() {
+        runCatching { SideStore.refreshSettingsIfDue() }
         if (System.currentTimeMillis() - lastCfgCheckAt < CFG_CHECK_EVERY_MS) return
         runCfgCheck(heal = true)
     }
@@ -111,7 +182,7 @@ object HostRuntime {
     /** 最后一次对外播报的业务状态，心跳帧复用它。 */
     @Volatile var lastState: String = "待命"
 
-    fun appContext(): Context? = try {
+    fun appContext(): Context? = testContextOverride ?: try {
         Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null) as? Context
     } catch (_: Throwable) { null }
 
@@ -138,6 +209,14 @@ object HostRuntime {
         val sp = settings() ?: return
         (sched as? AlarmScheduler)?.alarmClock = SettingKeys.bool(sp, SettingKeys.ALARM_CLOCK_ON)
         val cfg = RunnerConfig.fromPrefs(sp)
+        val epoch = synchronized(modeSwitchLock) {
+            val prev = lastObservedMode
+            if (prev != null && prev != cfg.mode) {
+                modeEpoch.incrementAndGet()
+            }
+            lastObservedMode = cfg.mode
+            modeEpoch.get()
+        }
         runner = AutoRunner(
             s, d, friends, policy, sched, cfg, ::logLine, alerts, view,
             pushCatalog = { tiers, courses, adv -> sendCatalog(tiers, courses, adv) },
@@ -145,18 +224,18 @@ object HostRuntime {
             pullSettings = { SideStore.refreshSettings() },
             jobCache = jobCache,
             screenInteractive = { screenOn() },
+            checkDailySchedulers = {
+                runCatching { ProfileLikeScheduler.maybeCatchUpIfOverdue() }
+                runCatching { DailySparkScheduler.maybeCatchUpIfOverdue() }
+            },
+            modeEpoch = epoch,
+            onCareerDone = { targetMode, expectedEpoch, reason ->
+                autoSwitchFromCareer(targetMode, expectedEpoch, reason)
+            },
+            onStatusChanged = { st -> sendStatus(st) },
             onSafetyPause = ::pauseForSafety,
         )
         PLog.i(TAG, "🎯 当前配置：${cfg.summary()}")
-    }
-
-    /** 安全熔断回调：立即关闭自动托管、取消已排闹钟并落盘，避免重启 QQ 后继续撞风控。 */
-    fun pauseForSafety(reason: String) {
-        autoEnabled = false
-        runCatching { scheduler?.cancel() }
-        persist { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
-        logLine("🛡️ 已执行安全自动暂停：$reason")
-        sendStatus("已因安全保护暂停")
     }
 
     /**
@@ -183,20 +262,97 @@ object HostRuntime {
         return missing.size
     }
 
-    /** 写设置（QQ 侧生效的那份）并上交主存。 */
-    fun persist(block: (SharedPreferences.Editor) -> Unit) {
+    /** 写设置（QQ 侧生效的那份）并上交主存；[changedKeys] 用于标明本次实际变更键，避免顺带拿陈旧键覆盖主存。 */
+    fun persist(changedKeys: Set<String> = emptySet(), block: (SharedPreferences.Editor) -> Unit) {
         val sp = settings() ?: return
-        lastPersistAt = System.currentTimeMillis()
-        val ed = sp.edit(); block(ed); ed.putLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, System.currentTimeMillis()); ed.apply()
-        runCatching { SideStore.backupSettings(sp) }
+        synchronized(settingsLock) {
+            val now = System.currentTimeMillis()
+            lastPersistAt = now
+            val ed = sp.edit()
+            block(ed)
+            ed.putLong(io.github.juwanhwang.autoqqpet.store.SettingsStamp.KEY, now)
+            ed.apply()
+            runCatching { SideStore.backupSettings(sp, changedKeys) }
+        }
     }
 
-    /** 按登记表写一个键；不认识的键或值不合法返回 false 且不写。 */
+    /**
+     * 手动切换干活模式（`adv` 命令 / `setopt adv_mode` 共用）：
+     * - 从非开职业模式切入 `career` 时，自动持久化 `career_prev_mode` 供完成后切回；
+     * - 递增 [modeEpoch] 防止旧的开职业完成回调误覆盖用户刚切的新模式；
+     * - 切到 `preset` 时重置排班游标。
+     */
+    fun setManualAdvMode(newMode: String): Boolean = synchronized(modeSwitchLock) {
+        val def = SettingKeys.ADV_MODE
+        val coerced = SettingKeys.coerce(def, newMode) as? String ?: return false
+        val sp = settings() ?: return false
+        val oldMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
+        val savePrev = coerced == "career" && oldMode != "career" &&
+            SettingKeys.coerce(SettingKeys.CAREER_PREV_MODE, oldMode) != null
+        val changed = buildSet {
+            if (!sp.contains(def.key) || oldMode != coerced) add(def.key)
+            if (savePrev && (!sp.contains(SettingKeys.CAREER_PREV_MODE.key) || SettingKeys.string(sp, SettingKeys.CAREER_PREV_MODE) != oldMode)) {
+                add(SettingKeys.CAREER_PREV_MODE.key)
+            }
+        }
+        if (changed.isNotEmpty()) {
+            persist(changed) { ed ->
+                SettingKeys.put(ed, def, coerced)
+                if (savePrev) SettingKeys.put(ed, SettingKeys.CAREER_PREV_MODE, oldMode)
+            }
+        }
+        modeEpoch.incrementAndGet()
+        lastObservedMode = coerced
+        if (coerced == "preset") daily?.setSchedule(0, 0)
+        if (coerced == "career") alerts.clear(Alerts.CAREER_DONE)
+        true
+    }
+
+    /**
+     * 开职业目标达成后的自动切挡（严格防误覆盖）：
+     * 必须在锁内验证 `modeEpoch == expectedEpoch` 且当前持久化 `adv_mode == "career"`；
+     * 若用户在 tick 期间手动切换了模式，直接跳过并返回 false。
+     */
+    fun autoSwitchFromCareer(targetMode: String, expectedEpoch: Long, reason: String): Boolean {
+        val sanitized = AutoRunner.resolveAfterDoneMode(targetMode, "auto")
+        val switched = synchronized(modeSwitchLock) {
+            val sp = settings() ?: return false
+            val curMode = SettingKeys.string(sp, SettingKeys.ADV_MODE)
+            if (modeEpoch.get() != expectedEpoch || curMode != "career") {
+                logLine("🛡 用户已手动切换模式，跳过开职业完成自动切挡（当前=${advModeCn(curMode)}，期望代号=$expectedEpoch/当前=${modeEpoch.get()}）")
+                return false
+            }
+            persist(setOf(SettingKeys.ADV_MODE.key)) { ed -> SettingKeys.put(ed, SettingKeys.ADV_MODE, sanitized) }
+            modeEpoch.incrementAndGet()
+            lastObservedMode = sanitized
+            if (sanitized == "preset") daily?.setSchedule(0, 0)
+            true
+        }
+        if (!switched) return false
+        val alertMsg = "$reason，已自动切换为【${advModeCn(sanitized)}】"
+        alerts.set(Alerts.CAREER_DONE, alertMsg, Alerts.Level.INFO, incident = "switched_${sanitized}_${expectedEpoch}")
+        logLine("🎉 $alertMsg")
+        rebuildRunner()
+        sendStatus("开职业完成，已切换为${advModeCn(sanitized)}")
+        rearmSoon("开职业完成自动切挡")
+        return true
+    }
+
+    /** 按登记表写一个键；不认识的键或值不合法返回 false 且不写；值未变化时不触发 persist/不盖新戳。 */
     fun setOption(key: String, raw: String): Boolean {
+        if (key == SettingKeys.ADV_MODE.key) return setManualAdvMode(raw)
         val def = SettingKeys.def(key) ?: return false
-        var ok = false
-        persist { ok = SettingKeys.put(it, def, raw) }
-        return ok
+        val coerced = SettingKeys.coerce(def, raw) ?: return false
+        val sp = settings() ?: return false
+        synchronized(settingsLock) {
+            val cur = sp.all[key]
+            if (cur != null && io.github.juwanhwang.autoqqpet.store.Store.sameValue(cur, coerced)) {
+                return true
+            }
+            var ok = false
+            persist(setOf(key)) { ok = SettingKeys.put(it, def, coerced) }
+            return ok
+        }
     }
 
     /**
@@ -204,6 +360,26 @@ object HostRuntime {
      * 且不再顶掉状态机自己排的唤醒（旧版每次 setopt 都 3 秒后硬跑一轮）。见 [TickDriver.settingChanged]。
      */
     fun rearmSoon(reason: String) = TickDriver.settingChanged(reason)
+
+    /** 连续多次 QQ 请求失败：彻底停止托管、取消闹钟并通知模块端更新常驻通知文案。 */
+    fun stopForOffline() {
+        offlineStopped = true
+        autoEnabled = false
+        runCatching { scheduler?.cancel() }
+        persist(setOf(SettingKeys.AUTO_ON.key)) { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
+        logLine("🛑 ${io.github.juwanhwang.autoqqpet.optimizer.TickStatus.OFFLINE_STOP_TEXT}")
+        sendStatus(io.github.juwanhwang.autoqqpet.optimizer.TickStatus.OFFLINE_STOPPED)
+    }
+
+    /** 命中风控码或账号下线广播时自动熔断停机，取消闹钟并持久化关闭 auto_on，避免继续重试加重风控。 */
+    fun pauseForSafety(reason: String) {
+        offlineStopped = false
+        autoEnabled = false
+        runCatching { scheduler?.cancel() }
+        persist(setOf(SettingKeys.AUTO_ON.key)) { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
+        logLine("🛡️ 安全熔断：$reason")
+        sendStatus("安全暂停：${reason.take(24)}")
+    }
 
     /**
      * 心跳/状态广播：旧 extras 全保留（兼容现有界面与看门狗），新增 `snapshot` JSON（docs/CONTRACT.md §2）。
@@ -226,6 +402,7 @@ object HostRuntime {
                     .setPackage(BuildConfig.APPLICATION_ID)
                     .putExtra("state", state)
                     .putExtra("auto_on", autoEnabled)
+                    .putExtra("offline_stopped", offlineStopped || TickStatus.isOfflineStopped(state))
                     .putExtra("next_wake_at", nextWake)
                     .putExtra("net_bad_at", netBad)
                     .putExtra("heartbeat", heartbeat)
@@ -260,7 +437,9 @@ object HostRuntime {
     }
 
     fun advModeCn(m: String): String = when (m) {
+        "preset" -> "最优排班"
         "auto" -> "最优调度"
+        "career" -> "开职业"
         "only" -> "只重复冒险"
         "work" -> "工作优先"
         "custom" -> "自定义排班"

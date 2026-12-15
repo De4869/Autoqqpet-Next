@@ -23,7 +23,9 @@ class FriendApi(private val s: PetSession) {
     }
 
     /** 好友池分页读取结果：[complete]=true 表示读到服务端 `hasMore=0` 正常收尾。 */
-    data class PoolResult(val items: List<Friend>, val complete: Boolean)
+    data class PoolResult(val friends: List<Friend>, val complete: Boolean) {
+        val items: List<Friend> get() = friends
+    }
 
     companion object {
         /**
@@ -32,13 +34,13 @@ class FriendApi(private val s: PetSession) {
          *  - 仅在连续 3 页无新增或 cursor 停滞（含 `ByteArray` 按内容比对）时才终止，避免偶发重复页误截断；
          *  - [requireComplete]=true 时若中途中断抛出异常，防止不完整快照覆盖已有大好友名册。
          */
-        internal fun readPool(
+        internal fun paginatePool(
             readPage: (ByteArray) -> ByteArray,
             source: Int = 6,
             maxPages: Int = 20,
-            pageRetries: Int = 3,
-            retryDelayMs: Long = 300L,
             requireComplete: Boolean = false,
+            pageRetries: Int = 3,
+            retryDelayMs: Long = 450L,
         ): PoolResult {
             val out = LinkedHashMap<String, Friend>()
             var cursor: ProtoBuf.WireValue? = null
@@ -75,6 +77,15 @@ class FriendApi(private val s: PetSession) {
             return PoolResult(out.values.toList(), complete)
         }
 
+        internal fun readPool(
+            readPage: (ByteArray) -> ByteArray,
+            source: Int = 6,
+            maxPages: Int = 20,
+            pageRetries: Int = 3,
+            retryDelayMs: Long = 300L,
+            requireComplete: Boolean = false,
+        ): PoolResult = paginatePool(readPage, source, maxPages, requireComplete, pageRetries, retryDelayMs)
+
         private fun readPoolPageWithRetry(
             readPage: (ByteArray) -> ByteArray,
             body: ByteArray,
@@ -109,11 +120,26 @@ class FriendApi(private val s: PetSession) {
      * 好友池 PK_FRIEND_LIST(0x985d_0)：f2=source(6)，翻页带 f1=cursor（原样回传 varint/bytes）。
      * 服务器一页只发 10 人：跟 cursor 翻到 hasMore=0（最多 [maxPages] 页，含单页重试与 ByteArray cursor 判等）。
      */
-    fun pool(source: Int = 6, maxPages: Int = 20): List<Friend> =
-        readPool({ body -> s.read(Commands.PK_FRIEND_LIST, body) }, source = source, maxPages = maxPages).items
+    fun pool(source: Int = 6, maxPages: Int = 20, requireComplete: Boolean = false): List<Friend> =
+        poolWithStatus(source = source, maxPages = maxPages, requireComplete = requireComplete).friends
+
+    fun poolWithStatus(
+        source: Int = 6,
+        maxPages: Int = 20,
+        requireComplete: Boolean = false,
+        pageRetries: Int = 3,
+        retryDelayMs: Long = 450L,
+    ): PoolResult = paginatePool(
+        readPage = { body -> s.read(Commands.PK_FRIEND_LIST, body) },
+        source = source,
+        maxPages = maxPages,
+        requireComplete = requireComplete,
+        pageRetries = pageRetries,
+        retryDelayMs = retryDelayMs,
+    )
 
     fun poolDetailed(source: Int = 6, maxPages: Int = 300, requireComplete: Boolean = false): PoolResult =
-        readPool({ body -> s.read(Commands.PK_FRIEND_LIST, body) }, source = source, maxPages = maxPages, requireComplete = requireComplete)
+        poolWithStatus(source = source, maxPages = maxPages, requireComplete = requireComplete)
 
     /** 宠物群列表 PET_GROUP_LIST(0x9b47_0)：首页空 body，翻页 `{1: cursor}`。 */
     fun groups(maxPages: Int = 10): List<PetGroup> {

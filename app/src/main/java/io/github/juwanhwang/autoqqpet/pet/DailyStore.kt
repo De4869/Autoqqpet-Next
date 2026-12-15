@@ -7,7 +7,7 @@ import io.github.juwanhwang.autoqqpet.log.PLog
  * 每日持久化（幂等基础）：按天记录各动作次数、已结算的 storyId、上次执行时间。
  * 跨天自动清零计数；storyId 结算去重避免重复领奖。存于 QQ 进程内 SharedPreferences。
  */
-class DailyStore(context: Context) {
+class DailyStore(context: Context) : JobUnlockStore {
 
     /**
      * 计数（"counts" 整串）的读-改-写锁：主循环、PK 旁路、杂事等通道会并发运行，
@@ -16,6 +16,7 @@ class DailyStore(context: Context) {
      * 读改写入口（increment / setCount / noteDone / noteHire）统一锁在这把锁上。
      */
     private val countsLock = Any()
+    private val jobUnlockLock = Any()
 
     private val prefs = context.applicationContext.getSharedPreferences("autoqqpet_daily", Context.MODE_PRIVATE)
     private val appCtx = context.applicationContext
@@ -77,8 +78,18 @@ class DailyStore(context: Context) {
             for (k in listOf("counts", "rewards", "dec_stats")) {
                 if (obj.has(k)) ed.putString(k, mergePairsMax(prefs.getString(k, "") ?: "", obj.optString(k, "")))
             }
-            for (k in listOf("fatigue", "adv_minutes")) {
-                if (obj.has(k)) ed.putInt(k, maxOf(prefs.getInt(k, 0), obj.optInt(k, 0)))
+            if (obj.has("fatigue")) {
+                val localF = prefs.getInt("fatigue", 0)
+                val backupF = obj.optInt("fatigue", 0)
+                // 允许负值人工校准偏移保留：本地已有非零校准优先保留本地，否则取备份
+                val mergedF = when {
+                    localF < 0 || backupF < 0 -> if (localF != 0) localF else backupF
+                    else -> maxOf(localF, backupF)
+                }
+                ed.putInt("fatigue", mergedF)
+            }
+            if (obj.has("adv_minutes")) {
+                ed.putInt("adv_minutes", maxOf(prefs.getInt("adv_minutes", 0), obj.optInt("adv_minutes", 0)))
             }
             for (k in listOf("ledger_ids", "done_ids", "settled", "counted_ids", "started_ids")) {
                 if (obj.has(k)) ed.putString(k, unionCsv(prefs.getString(k, "") ?: "", obj.optString(k, "")))
@@ -160,6 +171,51 @@ class DailyStore(context: Context) {
                 if (id.isEmpty() || id !in seen) { kept += line; if (id.isNotEmpty()) seen += id }
             }
             return kept.takeLast(LEDGER_CAP).joinToString("\n")
+        }
+
+        /** 按台账行 + 人工偏移计算规划口径的当日学工疲劳分钟（供 DailyStore 与 UI 降级解析共用）。 */
+        internal fun fatigueMinutesFromLines(
+            lines: List<String>,
+            offset: Int,
+            day: java.time.LocalDate = java.time.LocalDate.ofEpochDay(Day.today().toLong()),
+        ): Int {
+            var sum = 0
+            for (e in TodayTally.dedupe(lines.mapNotNull { TodayTally.parse(it, day) })) {
+                if (e.tag == "study" || e.tag == "work") {
+                    sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
+                }
+            }
+            return (sum + offset).coerceAtLeast(0)
+        }
+
+        /**
+         * 从去重后的台账条目计算单步在指定轮次的进度 `(次数, 分钟)`（供 [DailyStore.stepProgress] 与排班页 UI 共用）：
+         *  - 只认 `stepId == stepId && stepRound == round` 且排除 `rejected` / `earlyRecalled`；
+         *  - [expectedTag] 非空时校验 `e.tag == expectedTag`（纵深防御：杜绝规则改派或改步种类导致跨类串账）；
+         *  - 分钟先累加精确秒再整除 60（`(totalSec / 60L).toInt()`），与 [TodayTally] 严格同口径；
+         *  - 冒险分钟只认已确认完成（`e.finished`）的条目；学工分钟认已完成或已到期的条目（`e.finished || e.endMs <= nowMs`），
+         *    防止进行中任务提前领先统计页「今天」；
+         *  - [countInProgress] 为 `false` 时，次数也只认已完成或已到期的条目（用于排班页 UI 与「今天」卡片完全对齐）。
+         */
+        internal fun stepProgressFromEntries(
+            entries: List<TodayTally.Entry>,
+            stepId: String,
+            round: Int,
+            expectedTag: String? = null,
+            nowMs: Long = System.currentTimeMillis(),
+            countInProgress: Boolean = true,
+        ): Pair<Int, Int> {
+            var count = 0
+            var totalSec = 0L
+            for (e in entries) {
+                if (e.stepId != stepId || e.stepRound != round || e.rejected || e.earlyRecalled) continue
+                if (expectedTag != null && e.tag != expectedTag) continue
+                val done = e.finished || e.endMs <= nowMs
+                if (countInProgress || done) count++
+                val doneForMin = if (e.tag == "adventure") e.finished else done
+                if (doneForMin) totalSec += e.seconds
+            }
+            return count to (totalSec / 60L).toInt()
         }
 
         /** 金币曲线按时间戳并集（同戳本地优先），按时间升序。 */
@@ -246,6 +302,9 @@ class DailyStore(context: Context) {
                 .remove("feed-fail-ban-until")  // 照顾 Ban 冷却的到期时刻按天重开（命中次数在 counts 里同清）
                 .remove("bath-fail-ban-until")
                 .remove("write-ban-until")      // 全局写封禁冷却按天重开（命中次数 write-ban 在 counts 里同清）
+                .remove("job_unlock_spent")     // 职业自动解锁当日花费/次数/尝试按天清（job_unlock_pending 跨天保留）
+                .remove("job_unlock_count")
+                .remove("job_unlock_attempts")
                 .apply()
             dropOlderLogs()                 // 日志文件一天一个，保留 log_keep_days 天（默认 3）
         }
@@ -434,9 +493,9 @@ class DailyStore(context: Context) {
             TodayTally.parse(it, java.time.LocalDate.ofEpochDay(day.toLong()))
         })
 
-    /** 今日已开工某类任务的趟数（结算被拒的不算——它从没真正完成过开工）。 */
+    /** 今日已开工某类任务的趟数（结算被拒或手动提前召回的不算——它们没有真正完成开工）。 */
     internal fun journalStarted(tag: String, day: Int = today()): Int =
-        journalEntries(day).count { it.tag == tag && !it.rejected }
+        journalEntries(day).count { it.tag == tag && !it.rejected && !it.earlyRecalled }
 
     /** 台账里全部条目的实收汇总（名称在写入时已归一）。[lines] 缺省今天台账；归档昨日报告时传昨日行。 */
     internal fun journalRewards(lines: List<String> = ledger()): Map<String, Int> {
@@ -493,6 +552,27 @@ class DailyStore(context: Context) {
     }
 
     /**
+     * 检测到任务远早于预期到期时间结束（例如用户在 QQ 中手动召回 4h 打工）：
+     * 把台账行的时长由标称时长（如 240m）改写为实际耗时 [actualSeconds]，防止“启动 3 次 4h、召回 3 次 → 计成 12h”。
+     * [markAborted]=true 时追加「提前召回」标：不计今日完成次数/时长、不耗排班步进度、疲劳按实际整分钟向下取整（<60s 计 0 分）。
+     */
+    fun markEarlyRecalled(storyId: String, actualSeconds: Long, markAborted: Boolean): Boolean {
+        rollDayIfNeeded()
+        val sec = actualSeconds.coerceAtLeast(1L)
+        val ok = rewriteLedgerLine(storyId) { f ->
+            val dur = if (sec % 60 != 0L) "${sec}s" else "${sec / 60}m"
+            if (f.size >= 3) f[2] = dur
+            if (markAborted) {
+                if (f.none { it == "提前召回" }) f += "提前召回"
+            } else {
+                if (f.none { it == "结" }) f += "结"
+            }
+        }
+        if (ok) syncUpNow()
+        return ok
+    }
+
+    /**
      * 把一趟的结算实收记到它自己的台账行上（「赏=」字段，名称先归一、脏名丢弃——与 [addRewards] 同一过滤）。
      * 行还没落账（结算补记在同一流程后段才写行）时先存进缓冲，写行时由 [drainRewardBuffer] 并入。
      */
@@ -536,9 +616,14 @@ class DailyStore(context: Context) {
     fun fatigueMinutes(): Int {
         rollDayIfNeeded()
         var sum = 0
-        // 每行按开工时的分钟口径向上取整（与旧版 minutes 参数一致：90 秒的一趟旧记 2 分钟）
-        for (e in journalEntries()) if (e.tag == "study" || e.tag == "work") sum += ((e.seconds + 59) / 60).toInt()
-        return sum + prefs.getInt("fatigue", 0)
+        // 正常/进行中/满时被拒行按开工时的分钟口径向上取整（与旧版一致：90 秒的一趟记 2 分钟）；
+        // 提前召回行已改写为实际耗时，按整分钟向下取整（<60s 秒撤计 0 分钟，绝不把 4h 标称时长虚算进疲劳）。
+        for (e in journalEntries()) {
+            if (e.tag == "study" || e.tag == "work") {
+                sum += if (e.earlyRecalled) (e.seconds / 60).toInt() else ((e.seconds + 59) / 60).toInt()
+            }
+        }
+        return (sum + prefs.getInt("fatigue", 0)).coerceAtLeast(0)
     }
 
     fun addFatigue(min: Int) {
@@ -550,15 +635,60 @@ class DailyStore(context: Context) {
     fun setFatigue(min: Int) {
         rollDayIfNeeded()
         val adj = prefs.getInt("fatigue", 0)
-        prefs.edit().putInt("fatigue", min - (fatigueMinutes() - adj)).apply()
+        val raw = (fatigueMinutes() - adj).coerceAtLeast(0)
+        prefs.edit().putInt("fatigue", min.coerceAtLeast(0) - raw).apply()
     }
 
-    /** 今日冒险累计分钟（台账现算：各冒险行时长之和，结算后按实际时长修正）；adv_minutes 键只存人工偏移。 */
+    /**
+     * 对齐当日学工疲劳值（用户手动校准入口）：
+     *  1. 先清理今日台账里未标记「提前召回」的历史「被拒」学工行（如旧版被手动召回留下的 `240m|被拒`），
+     *     将其时长压为 `1s` 并打上「提前召回」标，避免虚算时长污染台账与疲劳；
+     *  2. [targetMin] < 0（自动对齐）：清空人工偏移，直接按清理后的实际台账分钟计；
+     *     [targetMin] >= 0（手动指定分钟）：将今日疲劳值精确对齐到 [targetMin]（0..1440）。
+     * @return (对齐前分钟, 对齐后分钟)
+     */
+    fun alignFatigue(targetMin: Int = -1): Pair<Int, Int> {
+        rollDayIfNeeded()
+        val before = fatigueMinutes()
+        val lines = ledger().toMutableList()
+        var changed = false
+        for (i in lines.indices) {
+            val f = lines[i].split('|').toMutableList()
+            if (f.size < 4) continue
+            val tag = f[1].trim()
+            if (tag != "study" && tag != "work") continue
+            val marks = f.drop(4).map { it.trim() }
+            if ("被拒" in marks && "提前召回" !in marks) {
+                f[2] = "1s"
+                f += "提前召回"
+                lines[i] = f.joinToString("|")
+                changed = true
+            }
+        }
+        if (changed) prefs.edit().putString("ledger", lines.joinToString("\n")).apply()
+        if (targetMin < 0) {
+            prefs.edit().remove("fatigue").apply()
+        } else {
+            val clamped = targetMin.coerceIn(0, 24 * 60)
+            // 先归零偏移再按清理后台账计算目标偏移
+            prefs.edit().remove("fatigue").apply()
+            val cleanBase = fatigueMinutes()
+            val diff = clamped - cleanBase
+            if (diff != 0) prefs.edit().putInt("fatigue", diff).apply()
+        }
+        val after = fatigueMinutes()
+        syncUpNow()
+        return before to after
+    }
+
+    /** 今日冒险累计分钟（台账现算：精确秒数累加后整除 60，排除被拒与提前召回，与 [TodayTally] 同口径）；adv_minutes 键只存人工偏移。 */
     fun adventureMinutes(): Int {
         rollDayIfNeeded()
-        var sum = 0
-        for (e in journalEntries()) if (e.tag == "adventure") sum += ((e.seconds + 59) / 60).toInt()
-        return sum + prefs.getInt("adv_minutes", 0)
+        var totalSec = 0L
+        for (e in journalEntries()) {
+            if (e.tag == "adventure" && !e.rejected && !e.earlyRecalled) totalSec += e.seconds
+        }
+        return ((totalSec / 60L).toInt() + prefs.getInt("adv_minutes", 0)).coerceAtLeast(0)
     }
 
     fun addAdventureMinutes(min: Int) {
@@ -672,30 +802,34 @@ class DailyStore(context: Context) {
 
     fun scheduleCursor(): Int = schState()[2].toIntOrNull() ?: 0
 
-    /** 推进到某一步（可选同时换轮，换轮时各步进度自然作废）。 */
+    /** 推进到某一步（可选同时换轮，换轮时各步进度自然作废，并同步刷新 sch_steps 防轮次漂移）。 */
     fun setSchedule(cursor: Int, round: Int = scheduleRound()) {
         rollDayIfNeeded()
         prefs.edit().putString("sch_state", "${today()};$round;$cursor").apply()
+        runCatching { refreshSchSteps() }
     }
 
     /**
      * 某步本轮已做的（次数, 分钟）——**从台账现算**（统一账本 2.1.13）：
-     * 带「步=本步@本轮」归属、未被拒的行计次数；学习/打工分钟按行时长（开工即记，与旧口径一致），
-     * 冒险分钟只认已确认完成（「结」）的行、按结算时修正过的实际时长（召回趟只跑几十秒，
-     * 按整趟记会把排班分钟提前凑满，2026-10-29 群友实报）。升版当天的 legacy 覆盖层叠加在最下层。
+     * 带「步=本步@本轮」归属、未被拒/未提前召回的行计入；传 [expectedTag] 时仅统计同种类条目（纵深防御）；
+     * 分钟采用精确秒累加后整除 60（与 [TodayTally] 同口径），不再逐条向上取整；
+     * 冒险分钟只认已确认完成（「结」）的行，学工分钟认已完成或已到期的行。升版当天的 legacy 覆盖层叠加在最下层。
      */
-    fun stepProgress(stepId: String): Pair<Int, Int> {
+    fun stepProgress(
+        stepId: String,
+        expectedTag: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Pair<Int, Int> {
         rollDayIfNeeded()
         val round = scheduleRound()
-        var count = 0; var minutes = 0
-        for (e in journalEntries()) {
-            if (e.stepId != stepId || e.stepRound != round || e.rejected) continue
-            count++
-            minutes += when {
-                e.tag == "adventure" -> if (e.finished) ((e.seconds + 59) / 60).toInt() else 0
-                else -> ((e.seconds + 59) / 60).toInt()
-            }
-        }
+        val (count, minutes) = stepProgressFromEntries(
+            entries = journalEntries(),
+            stepId = stepId,
+            round = round,
+            expectedTag = expectedTag,
+            nowMs = nowMs,
+            countInProgress = true,
+        )
         val legacy = legacyStepProgress(stepId, round)
         return (count + legacy.first) to (minutes + legacy.second)
     }
@@ -716,19 +850,17 @@ class DailyStore(context: Context) {
     }
 
     /** 台账里现有的步归属一览（哨兵报警时附带，定位旧账挂在哪个 id 名下）：`步id=次数/分钟`，跨轮合并，计数口径与 [stepProgress] 一致。 */
-    fun stepTagSummary(): String {
-        val byId = LinkedHashMap<String, Pair<Int, Int>>()
+    fun stepTagSummary(nowMs: Long = System.currentTimeMillis()): String {
+        val byId = LinkedHashMap<String, Pair<Int, Long>>()
         for (e in journalEntries()) {
-            if (e.stepId.isEmpty() || e.rejected) continue
-            val (c, m) = byId[e.stepId] ?: (0 to 0)
-            val add = when {
-                e.tag == "adventure" -> if (e.finished) ((e.seconds + 59) / 60).toInt() else 0
-                else -> ((e.seconds + 59) / 60).toInt()
-            }
-            byId[e.stepId] = (c + 1) to (m + add)
+            if (e.stepId.isEmpty() || e.rejected || e.earlyRecalled) continue
+            val (c, sec) = byId[e.stepId] ?: (0 to 0L)
+            val doneForMin = if (e.tag == "adventure") e.finished else (e.finished || e.endMs <= nowMs)
+            val addSec = if (doneForMin) e.seconds else 0L
+            byId[e.stepId] = (c + 1) to (sec + addSec)
         }
         if (byId.isEmpty()) return "（无）"
-        return byId.entries.joinToString("，") { (id, cm) -> "$id=${cm.first}次/${cm.second}分钟" }
+        return byId.entries.joinToString("，") { (id, cs) -> "$id=${cs.first}次/${(cs.second / 60L).toInt()}分钟" }
     }
 
     /**
@@ -827,7 +959,7 @@ class DailyStore(context: Context) {
         if (steps.isEmpty()) return "排班无步骤"
         val idx = scheduleCursor().coerceIn(0, steps.size - 1)
         val st = steps[idx]
-        val (c, m) = stepProgress(st.id)
+        val (c, m) = stepProgress(st.id, expectedTag = st.kind.ledgerTag)
         val group = when (st.kind) {
             StepKind.WORK -> st.groupName.ifBlank { if (st.career > 0) "type=${st.career}" else "任意职业" }
             StepKind.STUDY -> st.attr.ifBlank { "任意属性" }
@@ -1060,7 +1192,7 @@ class DailyStore(context: Context) {
      * 记一笔模块自己的金币支出（买补给、学费等，动作已发出并被受理后调）：
      * 下次 [noteGold] 先拿它解释余额下跌，不把模块自家花销误判成用户手动消费。
      */
-    fun noteModuleGoldSpend(amount: Int) {
+    override fun noteModuleGoldSpend(amount: Int) {
         if (amount <= 0) return
         rollDayIfNeeded()
         prefs.edit().putInt("gold.self", prefs.getInt("gold.self", 0) + amount).apply()
@@ -1494,5 +1626,129 @@ class DailyStore(context: Context) {
         val n = (prefs.getInt("pend.retry", 0)) + 1
         prefs.edit().putInt("pend.retry", n).apply()
         return n
+    }
+
+    // ---- 职业树自动解锁持久化（pending 与最近结果跨天保留；当日花费/次数/尝试跨天清零）----
+
+    private fun getLongCompat(key: String, default: Long = 0L): Long = when (val v = prefs.all[key]) {
+        is Number -> v.toLong()
+        is String -> v.toLongOrNull() ?: default
+        else -> default
+    }
+
+    private fun getIntCompat(key: String, default: Int = 0): Int = when (val v = prefs.all[key]) {
+        is Number -> v.toInt()
+        is String -> v.toIntOrNull() ?: default
+        else -> default
+    }
+
+    /** 待服务端职业树确认的解锁请求（不随零点清零，避免跨零点重复发写包扣双份金币）。 */
+    override fun jobUnlockPending(): Map<String, PendingUnlock> = synchronized(jobUnlockLock) {
+        val raw = prefs.getString("job_unlock_pending", "") ?: ""
+        if (raw.isBlank()) return emptyMap()
+        val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return emptyMap()
+        val out = LinkedHashMap<String, PendingUnlock>()
+        obj.keys().forEach { key ->
+            val item = obj.optJSONObject(key) ?: return@forEach
+            val atMs = item.optLong("at", 0L)
+            val cost = item.optLong("cost", 0L)
+            val name = item.optString("name", "")
+            if (atMs > 0L) out[key] = PendingUnlock(atMs = atMs, cost = cost, name = name)
+        }
+        out
+    }
+
+    override fun putJobUnlockPending(nodeKey: String, atMs: Long, cost: Long, name: String) {
+        if (nodeKey.isBlank()) return
+        synchronized(jobUnlockLock) {
+            val raw = prefs.getString("job_unlock_pending", "") ?: ""
+            val obj = runCatching { org.json.JSONObject(raw) }.getOrDefault(org.json.JSONObject())
+            obj.put(
+                nodeKey,
+                org.json.JSONObject()
+                    .put("at", atMs)
+                    .put("cost", cost.coerceAtLeast(0L))
+                    .put("name", name),
+            )
+            prefs.edit().putString("job_unlock_pending", obj.toString()).apply()
+        }
+    }
+
+    fun putJobUnlockPending(nodeKey: String, pending: PendingUnlock) {
+        putJobUnlockPending(nodeKey, pending.atMs, pending.cost, pending.name)
+    }
+
+    override fun removeJobUnlockPending(nodeKey: String) {
+        if (nodeKey.isBlank()) return
+        synchronized(jobUnlockLock) {
+            val raw = prefs.getString("job_unlock_pending", "") ?: ""
+            if (raw.isBlank()) return
+            val obj = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return
+            if (!obj.has(nodeKey)) return
+            obj.remove(nodeKey)
+            val ed = prefs.edit()
+            if (obj.length() == 0) ed.remove("job_unlock_pending") else ed.putString("job_unlock_pending", obj.toString())
+            ed.apply()
+        }
+    }
+
+    /** 今日职业自动解锁已消耗金币总额（跨天清零）。 */
+    override fun jobUnlockSpentToday(): Long {
+        rollDayIfNeeded()
+        return synchronized(jobUnlockLock) { getLongCompat("job_unlock_spent", 0L).coerceAtLeast(0L) }
+    }
+
+    /** 今日职业自动解锁已确认次数（跨天清零）。 */
+    override fun jobUnlockCountToday(): Int {
+        rollDayIfNeeded()
+        return synchronized(jobUnlockLock) { getIntCompat("job_unlock_count", 0).coerceAtLeast(0) }
+    }
+
+    /** 记录一笔已确认的职业自动解锁花费（同时累加当日花费与次数；跨天清零）。 */
+    override fun addJobUnlockSpend(cost: Long) {
+        rollDayIfNeeded()
+        synchronized(jobUnlockLock) {
+            val spent = getLongCompat("job_unlock_spent", 0L).coerceAtLeast(0L) + cost.coerceAtLeast(0L)
+            val count = getIntCompat("job_unlock_count", 0).coerceAtLeast(0) + 1
+            prefs.edit()
+                .putLong("job_unlock_spent", spent)
+                .putInt("job_unlock_count", count)
+                .apply()
+        }
+    }
+
+    /** 今日针对某职业节点发起过多少次解锁尝试（跨天清零）。 */
+    override fun jobUnlockAttemptsToday(nodeKey: String): Int {
+        if (nodeKey.isBlank()) return 0
+        rollDayIfNeeded()
+        return synchronized(jobUnlockLock) {
+            parsePairs("job_unlock_attempts")[nodeKey] ?: 0
+        }
+    }
+
+    /** 累加某职业节点当日解锁尝试次数并返回新值（跨天清零）。 */
+    override fun incJobUnlockAttempt(nodeKey: String): Int {
+        if (nodeKey.isBlank()) return 0
+        rollDayIfNeeded()
+        return synchronized(jobUnlockLock) {
+            val map = parsePairs("job_unlock_attempts")
+            val next = (map[nodeKey] ?: 0) + 1
+            map[nodeKey] = next
+            prefs.edit().putString("job_unlock_attempts", writePairs(map)).apply()
+            next
+        }
+    }
+
+    /** 最近一次职业自动解锁摘要文案（跨天保留，供 UI 展示）。 */
+    override fun lastJobUnlockText(): String = prefs.getString("job_unlock_last_text", "") ?: ""
+
+    /** 最近一次职业自动解锁时间戳 ms（跨天保留，供 UI 展示）。 */
+    override fun lastJobUnlockAt(): Long = getLongCompat("job_unlock_last_at", 0L)
+
+    override fun noteLastJobUnlock(text: String, atMs: Long) {
+        prefs.edit()
+            .putString("job_unlock_last_text", text)
+            .putLong("job_unlock_last_at", atMs)
+            .apply()
     }
 }
