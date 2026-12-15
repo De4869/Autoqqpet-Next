@@ -293,13 +293,14 @@ class Backend(context: Context) {
     /** 让 QQ 现读一次火花列表（结果经主存 friends_json 回来）。 */
     fun requestSparks() = send("sparks")
 
-    /** 排班：本地 + 主存 + QQ 三处一起写（广播丢了也能靠主存自愈）。 */
+    /** 排班：本地 + 主存（带待确认保护）+ QQ（带时间戳防乱序）三处一起写。 */
     fun saveSchedule(model: Schedule) = guard {
         val text = Schedule.encode(model)
+        val stamp = System.currentTimeMillis()
         prefs.edit().putString(Schedule.PREF_KEY, text).apply()
         touched()
-        Store.mergeSettingsLocal(ctx, mapOf(Schedule.PREF_KEY to text))
-        send("schedule") { putExtra("json", text) }
+        Store.mergeSettingsLocal(ctx, mapOf(Schedule.PREF_KEY to text), forceTouch = true)
+        send("schedule") { putExtra("json", text).putExtra("stamp", stamp) }
     }
 
     /** 排班 JSON：本地副本优先，没存过再从主存的设置快照里找（QQ 重装后也能接回来）。 */

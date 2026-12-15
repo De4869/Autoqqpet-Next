@@ -36,9 +36,12 @@ class ApplicationHook : XposedModule() {
         const val ACTION_TICK = "io.github.juwanhwang.autoqqpet.TICK"
         private const val PROBE_DELAY_MS = 8_000L
         private const val HEARTBEAT_MS = 60_000L
+        /** 冷启动时 QQ AppRuntime.isLogin() 常需数秒异步恢复，做 8s → 20s → 40s 零发包宽限复检。 */
+        private val STARTUP_LOGIN_GRACE_MS = longArrayOf(8_000L, 20_000L, 40_000L)
         @Volatile private var probed = false
         @Volatile private var receiverRegistered = false
         @Volatile private var heartBeating = false
+        private val startupLoginGraceRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
@@ -105,19 +108,68 @@ class ApplicationHook : XposedModule() {
         HostRuntime.daily = DailyStore(ctx).also { it.adoptFromStore() }
         HostRuntime.installAlerts(ctx)
         rebuildFriends()
-        runCatching { HostRuntime.friends?.refreshRoster() ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
-        runCatching { HostRuntime.friends?.refreshGroups()?.size ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 宠物群列表已刷新（$it 个）") }
+        val loggedIn = HostRuntime.service?.isLoggedIn() ?: true
+        if (loggedIn) {
+            runCatching { HostRuntime.friends?.refreshRosterIfStale() ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 好友名册已刷新（$it 人）") }
+            runCatching { HostRuntime.friends?.refreshGroups()?.size ?: 0 }.onSuccess { if (it > 0) PLog.i(TAG, "👥 宠物群列表已刷新（$it 个）") }
+        } else {
+            PLog.w(TAG, "⏳ 启动检测到 QQ 暂未进入已登录态（冷启动常见，跳过名册刷新与探针，稍后宽限复检）")
+        }
         HostRuntime.scheduler = AlarmScheduler(ctx, ACTION_TICK)
         HostRuntime.autoEnabled = SettingKeys.bool(settings, SettingKeys.AUTO_ON)
         HostRuntime.rebuildRunner()
         registerCmdReceiver(ctx)
         startHeartbeat()
+        if (!loggedIn) {
+            if (HostRuntime.autoEnabled) {
+                HostRuntime.sendStatus("等待 QQ 登录态恢复…")
+                scheduleStartupLoginGrace()
+            } else {
+                HostRuntime.sendStatus("待命")
+            }
+            return
+        }
         selfTest()
         if (HostRuntime.autoEnabled) {
             // 续跑：QQ 被杀重开后若自动模式开着，立刻补一个 tick 接回循环（走 tick 专用线程，与闹钟 tick 串行）
             PLog.i(TAG, "♻️ 检测到自动模式开启，QQ 启动续跑 tick")
             TickDriver.request("resume") { r -> PLog.i(TAG, "续跑 tick → $r") }
         } else HostRuntime.sendStatus("待命")
+    }
+
+    /**
+     * QQ 冷启动时 `Application.onCreate` 阶段 `AppRuntime.isLogin()` 常需数秒才异步恢复；
+     * 先在后台做 8s → 20s → 40s 三次零发包宽限复检，避免冷启动误杀托管：
+     * 一旦恢复登录即补做名册/只读探针与续跑 tick；连续 ~68s 仍未登录才判定真掉线并自动安全暂停。
+     */
+    private fun scheduleStartupLoginGrace() {
+        if (!startupLoginGraceRunning.compareAndSet(false, true)) return
+        Thread {
+            try {
+                for ((idx, waitMs) in STARTUP_LOGIN_GRACE_MS.withIndex()) {
+                    try { Thread.sleep(waitMs) } catch (_: InterruptedException) { break }
+                    if (!HostRuntime.autoEnabled) return@Thread
+                    if (HostRuntime.service?.isLoggedIn() == true) {
+                        HostRuntime.selfUin = HostRuntime.service?.selfUin()?.ifBlank { null }
+                        PLog.i(TAG, "✅ 冷启动第 ${idx + 1} 次复检确认 QQ 已登录，恢复只读探针与续跑")
+                        runCatching { HostRuntime.friends?.refreshRosterIfStale() ?: 0 }
+                        runCatching { HostRuntime.friends?.refreshGroups()?.size ?: 0 }
+                        selfTest()
+                        if (HostRuntime.autoEnabled) {
+                            TickDriver.request("resume") { r -> PLog.i(TAG, "冷启动续跑 tick → $r") }
+                        }
+                        return@Thread
+                    }
+                    PLog.w(TAG, "⏳ 冷启动登录复检第 ${idx + 1}/${STARTUP_LOGIN_GRACE_MS.size} 次仍未登录（零发包）")
+                }
+                if (HostRuntime.autoEnabled && HostRuntime.service?.isLoggedIn() == false) {
+                    val sec = STARTUP_LOGIN_GRACE_MS.sum() / 1000L
+                    HostRuntime.pauseForSafety("冷启动宽限 ${sec}s 后 QQ 仍未处于登录态，请先登录 QQ 后再手动开启")
+                }
+            } finally {
+                startupLoginGraceRunning.set(false)
+            }
+        }.apply { name = "AsyncWorker-Sync"; isDaemon = true; start() }
     }
 
     private fun buildBridge(loader: ClassLoader) {
@@ -171,12 +223,66 @@ class ApplicationHook : XposedModule() {
             // 进程内通道（QQ 自己 → 自己：闹钟 tick）：不导出。同应用发送照常送达，
             // 模块 App 与其它应用都进不来，它们各有自己的路（App 走上面那条）。
             androidx.core.content.ContextCompat.registerReceiver(ctx, tickReceiver, IntentFilter(ACTION_TICK), androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+            registerAccountKickLogger(ctx)
             receiverRegistered = true
             PLog.i(TAG, "已注册命令广播接收器: $ACTION_CMD（${CommandRouter.names().size} 条命令）")
         } catch (t: Throwable) {
             PLog.e(TAG, "注册广播失败", t)
         }
     }
+
+    /**
+     * 只读监听 QQ 进程内账号被踢/强制下线/过期广播（纯标准 BroadcastReceiver，零 Xposed Hook）：
+     * 过滤掉敏感凭据字段，仅记录 title/msg/reason/sameDevice 等脱敏信息；若此时开启着自动托管则立即触发安全暂停。
+     */
+    private fun registerAccountKickLogger(ctx: Context) {
+        val filter = IntentFilter().apply {
+            addAction("mqq.intent.action.ACCOUNT_KICKED")
+            addAction("mqq.intent.action.FORCE_LOGOUT")
+            addAction("mqq.intent.action.ACCOUNT_EXPIRED")
+        }
+        val kickReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val detail = formatKickIntent(context ?: ctx, intent)
+                HostRuntime.logLine("🚨 收到 QQ 账号下线广播（$action）：$detail")
+                if (HostRuntime.autoEnabled) {
+                    HostRuntime.pauseForSafety("收到 QQ 账号下线通知（$action）：$detail")
+                }
+            }
+        }
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                ctx, kickReceiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onFailure { PLog.w(TAG, "账号下线日志监听器注册失败：${it.message}") }
+    }
+
+    internal fun formatKickIntent(ctx: Context, intent: Intent): String = runCatching {
+        val hostLoader = LoaderProbes.classLoaderRef ?: ctx.classLoader
+        runCatching { intent.setExtrasClassLoader(hostLoader) }
+        val extras = intent.extras ?: return@runCatching "无附加信息"
+        runCatching { extras.classLoader = hostLoader }
+        val secretKeys = listOf("token", "key", "sig", "stweb", "skey", "a2", "d2", "pwd", "pass")
+        val parts = ArrayList<String>()
+        val keys = runCatching { extras.keySet().sorted() }.getOrElse {
+            listOf("title", "msg", "reason", "uin", "isSameDevice", "isTokenExpired", "type", "errCode", "errorMsg", "kickInfo")
+        }
+        for (k in keys) {
+            val lower = k.lowercase()
+            if (secretKeys.any { lower.contains(it) }) continue
+            val text = runCatching {
+                @Suppress("DEPRECATION")
+                val v = extras.get(k) ?: return@runCatching ""
+                when (v) {
+                    is ByteArray -> "<${v.size}B>"
+                    else -> v.toString().replace('\n', ' ').trim().take(160)
+                }
+            }.getOrDefault("")
+            if (text.isNotEmpty()) parts += "$k=$text"
+        }
+        if (parts.isEmpty()) "无可读字段" else parts.joinToString(" | ")
+    }.getOrElse { "读取附加信息失败(${it.javaClass.simpleName}: ${it.message?.take(60)})" }
 
     /**
      * 心跳：auto 开着就每 60s 报一帧（30 分钟一节课期间本来就没动静，只靠 tick 播报看门狗会误判挂死）。

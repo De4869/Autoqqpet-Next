@@ -22,32 +22,98 @@ class FriendApi(private val s: PetSession) {
         val displayName: String get() = nick.ifBlank { uin }
     }
 
-    /**
-     * 好友池 PK_FRIEND_LIST(0x985d_0)：f2=source(6)，翻页带 f1=cursor（原样回传 varint/bytes）。
-     * 服务器一页只发 10 人：跟 cursor 翻到 hasMore=0（最多 [maxPages] 页，挡空页与 cursor 不前进）。
-     */
-    fun pool(source: Int = 6, maxPages: Int = 20): List<Friend> {
-        val out = LinkedHashMap<String, Friend>()
-        var cursor: ProtoBuf.WireValue? = null
-        var page = 0
-        while (page++ < maxPages) {
-            val c = cursor
-            val body = pb {
-                num(2, source)
-                when {
-                    c == null -> Unit
-                    c.wireType == ProtoBuf.WIRE_VARINT -> num(1, c.value as Long)
-                    else -> bytes(1, c.value as ByteArray)
+    /** 好友池分页读取结果：[complete]=true 表示读到服务端 `hasMore=0` 正常收尾。 */
+    data class PoolResult(val items: List<Friend>, val complete: Boolean)
+
+    companion object {
+        /**
+         * 好友池分页读取核心（纯逻辑，可单测）：
+         *  - 单页读取失败按 [pageRetries] 次退避重试；
+         *  - 仅在连续 3 页无新增或 cursor 停滞（含 `ByteArray` 按内容比对）时才终止，避免偶发重复页误截断；
+         *  - [requireComplete]=true 时若中途中断抛出异常，防止不完整快照覆盖已有大好友名册。
+         */
+        internal fun readPool(
+            readPage: (ByteArray) -> ByteArray,
+            source: Int = 6,
+            maxPages: Int = 20,
+            pageRetries: Int = 3,
+            retryDelayMs: Long = 300L,
+            requireComplete: Boolean = false,
+        ): PoolResult {
+            val out = LinkedHashMap<String, Friend>()
+            var cursor: ProtoBuf.WireValue? = null
+            var page = 0
+            var stalePages = 0
+            var complete = false
+            while (page++ < maxPages) {
+                val c = cursor
+                val body = pb {
+                    num(2, source)
+                    when {
+                        c == null -> Unit
+                        c.wireType == ProtoBuf.WIRE_VARINT -> num(1, c.value as Long)
+                        else -> bytes(1, c.value as ByteArray)
+                    }
+                }
+                val p = readPoolPageWithRetry(readPage, body, pageRetries.coerceAtLeast(1), retryDelayMs, requireComplete) ?: break
+                val before = out.size
+                p.items.forEach { out.putIfAbsent(it.uin, Friend(it.uin, it.petId, it.powerF3, it.powerF4, it.nick, it.bagId)) }
+                if (!p.hasMore) {
+                    complete = true
+                    break
+                }
+                val grew = out.size > before
+                stalePages = if (grew) 0 else stalePages + 1
+                val nextCursor = p.cursor
+                val cursorStuck = nextCursor == null || sameWireValue(nextCursor, cursor)
+                if (cursorStuck || stalePages >= 3 || page >= maxPages) {
+                    if (requireComplete) error("好友列表未读完整（已读 ${out.size} 人，第 $page 页中断）")
+                    break
+                }
+                cursor = nextCursor
+            }
+            return PoolResult(out.values.toList(), complete)
+        }
+
+        private fun readPoolPageWithRetry(
+            readPage: (ByteArray) -> ByteArray,
+            body: ByteArray,
+            attempts: Int,
+            retryDelayMs: Long,
+            rethrowOnFail: Boolean,
+        ): Parsers.PkPage? {
+            var lastErr: Throwable? = null
+            for (i in 0 until attempts) {
+                val r = runCatching { Parsers.pkPage(readPage(body)) }
+                if (r.isSuccess) return r.getOrThrow()
+                lastErr = r.exceptionOrNull()
+                if (i + 1 < attempts && retryDelayMs > 0L) {
+                    runCatching { Thread.sleep(retryDelayMs * (i + 1)) }
                 }
             }
-            val p = runCatching { Parsers.pkPage(s.read(Commands.PK_FRIEND_LIST, body)) }.getOrNull() ?: break
-            val before = out.size
-            p.items.forEach { out.putIfAbsent(it.uin, Friend(it.uin, it.petId, it.powerF3, it.powerF4, it.nick, it.bagId)) }
-            if (p.cursor == null || !p.hasMore || p.cursor == cursor || out.size == before) break
-            cursor = p.cursor
+            if (rethrowOnFail && lastErr != null) throw lastErr
+            return null
         }
-        return out.values.toList()
+
+        internal fun sameWireValue(a: ProtoBuf.WireValue?, b: ProtoBuf.WireValue?): Boolean {
+            if (a === b) return true
+            if (a == null || b == null || a.wireType != b.wireType) return false
+            return when {
+                a.value is ByteArray && b.value is ByteArray -> a.value.contentEquals(b.value)
+                else -> a.value == b.value
+            }
+        }
     }
+
+    /**
+     * 好友池 PK_FRIEND_LIST(0x985d_0)：f2=source(6)，翻页带 f1=cursor（原样回传 varint/bytes）。
+     * 服务器一页只发 10 人：跟 cursor 翻到 hasMore=0（最多 [maxPages] 页，含单页重试与 ByteArray cursor 判等）。
+     */
+    fun pool(source: Int = 6, maxPages: Int = 20): List<Friend> =
+        readPool({ body -> s.read(Commands.PK_FRIEND_LIST, body) }, source = source, maxPages = maxPages).items
+
+    fun poolDetailed(source: Int = 6, maxPages: Int = 300, requireComplete: Boolean = false): PoolResult =
+        readPool({ body -> s.read(Commands.PK_FRIEND_LIST, body) }, source = source, maxPages = maxPages, requireComplete = requireComplete)
 
     /** 宠物群列表 PET_GROUP_LIST(0x9b47_0)：首页空 body，翻页 `{1: cursor}`。 */
     fun groups(maxPages: Int = 10): List<PetGroup> {

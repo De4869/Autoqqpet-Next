@@ -14,6 +14,18 @@ import io.github.juwanhwang.autoqqpet.store.SettingKeys
 /** 托管控制与设置类命令（UI 主要用这一组；字段契约见 docs/CONTRACT.md §3）。 */
 object CoreCommands {
 
+    @Volatile private var lastScheduleStamp: Long = 0L
+
+    /** 校验并解析 `CMD("schedule")` 携带的排班 JSON：允许合法空排班，仅拒绝损坏/非法 JSON。 */
+    internal fun parseValidScheduleJson(json: String): Schedule? {
+        val obj = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return null
+        if (obj.optInt("v", -1) > Schedule.SCHEMA_V) return null
+        val stepsArr = obj.optJSONArray("steps") ?: return null
+        val parsed = Schedule.parse(json)
+        if (stepsArr.length() > 0 && parsed.steps.isEmpty()) return null
+        return parsed
+    }
+
     fun register(r: CommandRouter) = r.register(
         CommandSpec("auto", Lane.CMD, "开启自动托管（--es attr 力量|智力|魅力 可选）并请求跑一轮（经闸门：已在跑/刚跑过就不重复跑）") { c ->
             val attr = c.str("attr").ifBlank { null }
@@ -22,15 +34,27 @@ object CoreCommands {
             val attrChanged = attr != null && sp?.getString(SettingKeys.ATTR.key, null) != attr
             HostRuntime.persist { ed -> ed.putBoolean(SettingKeys.AUTO_ON.key, true); if (attr != null) ed.putString(SettingKeys.ATTR.key, attr) }
             HostRuntime.autoEnabled = true
-            if (!wasOn) {
+            val isManual = c.str("src") != "watchdog"
+            if (!wasOn || isManual) {
                 io.github.juwanhwang.autoqqpet.optimizer.AutoRunner.resetSafetyState()
                 HostRuntime.alerts.clear(Alerts.RISK_PAUSE)
+                HostRuntime.alerts.clear(Alerts.CARE_BLOCKED)
+                HostRuntime.runner?.clearWriteBanForRecovery("手动开启/重开自动") ?: run {
+                    HostRuntime.daily?.let { d ->
+                        io.github.juwanhwang.autoqqpet.pet.WriteBanState(d).clear()
+                        d.setBanUntilMs(io.github.juwanhwang.autoqqpet.pet.CareManager.KEY_FEED_FAIL, 0L)
+                        d.setCount("${io.github.juwanhwang.autoqqpet.pet.CareManager.KEY_FEED_FAIL}-ban", 0)
+                        d.setBanUntilMs(io.github.juwanhwang.autoqqpet.pet.CareManager.KEY_BATH_FAIL, 0L)
+                        d.setCount("${io.github.juwanhwang.autoqqpet.pet.CareManager.KEY_BATH_FAIL}-ban", 0)
+                    }
+                }
             }
             // 已经开着且设置没变（看门狗补发的 auto 多半是这种）就不重建 runner：重建会丢掉进程内节流状态
             if (!wasOn || attrChanged || HostRuntime.runner == null) HostRuntime.rebuildRunner()
+            else if (isManual) HostRuntime.runner?.resetNetworkHealth()
             c.log("▶️ 自动模式开启${if (wasOn) "（本来就开着）" else ""}")
             // 本来就开着且没改设置（看门狗/界面重复补发）→ 当“补一轮”处理：状态机已排好唤醒就不另起（D2）
-            TickDriver.request(if (wasOn && !attrChanged) "auto-resend" else "auto")
+            TickDriver.request(if (wasOn && !attrChanged) "auto-resend" else "auto", force = !wasOn || attrChanged)
         },
         CommandSpec("autooff", Lane.CMD, "关闭自动托管") { c ->
             HostRuntime.persist { it.putBoolean(SettingKeys.AUTO_ON.key, false) }
@@ -43,7 +67,8 @@ object CoreCommands {
         },
         CommandSpec("refresh", Lane.TICK, "立即刷新：auto 开着就请求跑一轮（经闸门）；关着只读数值/任务并推一帧快照（不开任务）") { c ->
             if (HostRuntime.autoEnabled) {
-                if (!TickDriver.request("refresh")) HostRuntime.sendStatus(HostRuntime.lastState)
+                val cleared = HostRuntime.runner?.clearWriteBanForRecovery("手动刷新") == true
+                if (!TickDriver.request("refresh", force = cleared)) HostRuntime.sendStatus(HostRuntime.lastState)
                 return@CommandSpec
             }
             val s = c.service() ?: return@CommandSpec
@@ -106,18 +131,33 @@ object CoreCommands {
         CommandSpec("schedule", Lane.CMD, "自定义排班：--es json <整份> 写入；op=show|reset|clear") { c ->
             val sp = HostRuntime.settings() ?: return@CommandSpec
             val json = c.str("json")
+            val stamp = c.long("stamp", 0L)
             if (json.isNotBlank()) {
-                val parsed = Schedule.parse(json)
-                if (parsed.steps.isEmpty()) { c.log("📋 排班 JSON 解不出步骤（${json.length} 字节），不写入"); return@CommandSpec }
-                HostRuntime.persist { it.putString(Schedule.PREF_KEY, Schedule.encode(parsed)) }
+                val parsed = parseValidScheduleJson(json)
+                if (parsed == null) { c.log("📋 排班 JSON 格式不合法（${json.length} 字节），不写入"); return@CommandSpec }
+                if (stamp > 0L && stamp < lastScheduleStamp) {
+                    c.log("📋 忽略乱序旧排班（stamp=$stamp < $lastScheduleStamp）")
+                    return@CommandSpec
+                }
+                if (stamp > 0L) lastScheduleStamp = stamp
+                val encoded = Schedule.encode(parsed)
+                HostRuntime.persist { it.putString(Schedule.PREF_KEY, encoded) }
                 // 步 id 与指纹一并留档：步进度按 id 记在台账上，哪天进度归零要能对出是哪一步的 id 变了（2026-11-10 Hey 实报后加）
-                c.log("📋 排班已写入：${parsed.summary()}｜步id=${parsed.steps.joinToString(",") { it.id }}｜指纹=${Integer.toHexString(Schedule.encode(parsed).hashCode())}")
+                c.log("📋 排班已写入：${parsed.summary()}｜步id=${parsed.steps.joinToString(",") { it.id }}｜指纹=${Integer.toHexString(encoded.hashCode())}")
                 HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("排班")
                 return@CommandSpec
             }
             when (c.op) {
                 "reset" -> { HostRuntime.daily?.setSchedule(0, 0); c.log("📋 排班游标回到第 1 步，轮次归零") }
-                "clear" -> { HostRuntime.persist { it.remove(Schedule.PREF_KEY) }; HostRuntime.rebuildRunner(); c.log("📋 已清空排班") }
+                "clear" -> {
+                    if (stamp > 0L && stamp < lastScheduleStamp) {
+                        c.log("📋 忽略乱序清空排班（stamp=$stamp < $lastScheduleStamp）")
+                        return@CommandSpec
+                    }
+                    if (stamp > 0L) lastScheduleStamp = stamp
+                    HostRuntime.persist { it.putString(Schedule.PREF_KEY, Schedule.encode(Schedule.OFF)) }
+                    HostRuntime.rebuildRunner(); HostRuntime.rearmSoon("排班"); c.log("📋 已清空排班")
+                }
                 else -> {
                     val cur = Schedule.parse(sp.getString(Schedule.PREF_KEY, ""))
                     c.log("📋 ${cur.summary()}（模式=${HostRuntime.advModeCn(SettingKeys.string(sp, SettingKeys.ADV_MODE))}）")

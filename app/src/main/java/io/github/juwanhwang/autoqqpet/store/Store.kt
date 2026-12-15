@@ -123,21 +123,30 @@ object Store {
      * 界面改设置时直接合并进主存（同进程，不用 binder）。
      * 这样即使 QQ 当时没在跑、广播送不到，改动也已经落到持久主存。
      */
-    fun mergeSettingsLocal(context: Context, delta: Map<String, Any?>) {
+    fun mergeSettingsLocal(context: Context, delta: Map<String, Any?>, forceTouch: Boolean = false) {
         val sp = prefs(context)
         val obj = runCatching { JSONObject(sp.getString(EXTRACT_SETTINGS, "{}") ?: "{}") }.getOrDefault(JSONObject())
         // 只合并真变化的键（R10：值没变就不盖新戳，免得“没改动的旧值”因为戳更新而压过 QQ 侧的新值）
         val usable = delta.filterKeys { it in SETTINGS_KEYS }.filterValues { it != null }
-            .filter { (k, v) -> !sameValue(obj.opt(k), v) }
+            .let { map -> if (forceTouch) map else map.filter { (k, v) -> !sameValue(obj.opt(k), v) } }
         if (usable.isEmpty()) return
         usable.forEach { (k, v) -> obj.put(k, v) }
         val now = System.currentTimeMillis()
-        obj.put(SettingsStamp.KEY, now)
-        // 分键新鲜度：记下每个键的本地修改时刻（receiveHostSettings 用），过期记录顺手清掉
+        obj.put(SettingsStamp.KEY, maxOf(now, obj.optLong(SettingsStamp.KEY, 0L)))
+        // 分键新鲜度 + 待确认送达键：记下本地修改时刻，防止 QQ 在未收到前拿旧值覆盖排班/设置
         val ats = runCatching { JSONObject(sp.getString(SETTINGS_LOCAL_KEYS, "{}") ?: "{}") }.getOrDefault(JSONObject())
-        usable.keys.forEach { ats.put(it, now) }
+        val pending = runCatching { JSONObject(sp.getString(SETTINGS_PENDING_KEYS, "{}") ?: "{}") }.getOrDefault(JSONObject())
+        usable.keys.forEach { k ->
+            ats.put(k, now)
+            if (k in UI_AUTHORITATIVE_KEYS) pending.put(k, now)
+        }
         ats.keys().asSequence().toList().forEach { if (now - ats.optLong(it, 0L) > 600_000L) ats.remove(it) }
-        sp.edit().putString(EXTRACT_SETTINGS, obj.toString()).putString(SETTINGS_LOCAL_KEYS, ats.toString()).apply()
+        pending.keys().asSequence().toList().forEach { if (now - pending.optLong(it, 0L) > 24 * 3600_000L) pending.remove(it) }
+        sp.edit()
+            .putString(EXTRACT_SETTINGS, obj.toString())
+            .putString(SETTINGS_LOCAL_KEYS, ats.toString())
+            .putString(SETTINGS_PENDING_KEYS, pending.toString())
+            .apply()
     }
 
     /**
@@ -195,6 +204,9 @@ object Store {
     /** 界面本地改设置的分键时刻（主存 prefs 里的 JSON）：合并 QQ 上交时，刚改过的键不许被旧值盖。 */
     const val SETTINGS_LOCAL_KEYS = "settings_local_keys"
 
+    /** 界面权威键：仅界面主动编辑（如排班 JSON），未确认送达 QQ 前严禁被 QQ 上交的旧值回弹覆盖。 */
+    private val UI_AUTHORITATIVE_KEYS = setOf("schedule_json")
+    const val SETTINGS_PENDING_KEYS = "settings_pending_keys"
     /** 分键新鲜度窗口：界面改完这么久内，QQ 上交的同键旧值不采纳（它整包戳新只是因为改了别的键）。 */
     const val SETTINGS_GUARD_WINDOW_MS = 90_000L
 
@@ -255,9 +267,22 @@ object Store {
             sendToHost(context, cur.toString(), null)
             return -1
         }
+        val pendingObj = runCatching { JSONObject(sp.getString(SETTINGS_PENDING_KEYS, "{}") ?: "{}") }.getOrDefault(JSONObject())
+        var pendingDirty = false
+        val pendingProtected = HashSet<String>()
+        for (k in pendingObj.keys().asSequence().toList()) {
+            if (!inc.has(k) || !cur.has(k)) continue
+            if (sameValue(inc.opt(k), cur.opt(k))) {
+                pendingObj.remove(k)
+                pendingDirty = true
+            } else {
+                pendingProtected += k
+            }
+        }
+        if (pendingDirty) sp.edit().putString(SETTINGS_PENDING_KEYS, pendingObj.toString()).apply()
         val differs = inc.keys().asSequence()
             .filter { k -> SettingKeys.def(k) != null && !sameValue(inc.opt(k), cur.opt(k)) }.toSet()
-        val protected = freshLocalKeys(localKeyAts(context), System.currentTimeMillis()).intersect(differs)
+        val protected = (freshLocalKeys(localKeyAts(context), System.currentTimeMillis()) + pendingProtected).intersect(differs)
         if (protected.isNotEmpty()) {
             PLog.i(TAG, "🛡 ${protected.joinToString("、")} 刚在界面改过，QQ 上交的旧值不采纳；合并后回送 QQ")
         }

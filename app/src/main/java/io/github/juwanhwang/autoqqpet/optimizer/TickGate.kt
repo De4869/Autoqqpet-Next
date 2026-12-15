@@ -101,6 +101,12 @@ class NetHealth(private val threshold: Int = 2, private val clock: () -> Long = 
         return false
     }
 
+    @Synchronized
+    fun reset() {
+        fails = 0
+        staleAt = 0L
+    }
+
     companion object {
         /** 一轮是不是“读全挂了”：本轮至少一次读失败（超时/传输层/未就绪），且没有任何一次读成功。 */
         fun isBadRound(readOk: Int, readFail: Int, notReady: Boolean): Boolean =
@@ -133,6 +139,10 @@ object TickStatus {
     fun error(msg: String?): String = "error:${(msg ?: "未知").take(60)}"
     fun netRetry(msg: String?): String = "net-retry:${(msg ?: "读超时").take(60)}"
     fun skipped(why: String): String = "skipped:$why"
+
+    /** 网络或会话未就绪时，保留尚未到点的重试闹钟。若它已经到点并被合并，则仍需补跑。 */
+    fun awaitingRetry(result: String, nextWakeAt: Long, now: Long): Boolean =
+        nextWakeAt > now && (result.startsWith("net-retry:") || result == "not-ready")
 
     /** 被丢弃的请求不应改写对外状态。 */
     fun isSkip(s: String): Boolean = s.startsWith("skipped:")

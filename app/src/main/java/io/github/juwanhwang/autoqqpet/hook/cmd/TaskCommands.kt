@@ -33,8 +33,14 @@ object TaskCommands {
             val workOnly = c.str("kind", "work") != "all"
             val background = c.str("background") == "1"
             AdSweepHost.clearCancel()
-            val out = AdHistorySweeper(s, ctx, { c.log(it) }, { AdSweepHost.publish(it) })
-                .sweep(maxScan, workOnly, background, cancelled = { AdSweepHost.isCancelRequested() })
+            val worker = Thread.currentThread()
+            AdSweepHost.attachWorker(worker)
+            val out = try {
+                AdHistorySweeper(s, ctx, { c.log(it) }, { AdSweepHost.publish(it) })
+                    .sweep(maxScan, workOnly, background, cancelled = { AdSweepHost.isCancelRequested() })
+            } finally {
+                AdSweepHost.detachWorker(worker)
+            }
             c.log("📺 adall " + out.describe())
         },
         CommandSpec("adsweepstop", Lane.CMD, "取消正在跑的历史广告补领") { c ->

@@ -37,6 +37,7 @@ class FriendPolicy(context: Context) {
         /** 失败退避：`下次允许的毫秒;连续失败次数`。 */
         const val KEY_SPARK_BACKOFF = "spark_backoff"
         const val KEY_ROSTER_AT = "roster_at"
+        const val KEY_FULL_ROSTER_AT = "full_roster_at"
         const val KEY_SPARK_BL = "spark_bl"
         const val KEY_SPARK_POKED = "spark_poked"
         const val KEY_SPARKS = "sparks"
@@ -237,15 +238,30 @@ class FriendPolicy(context: Context) {
     // ---- 好友名册（界面“随时拉黑任何人”靠它，不需要先打过一次）----
 
     /**
-     * 存一份服务器好友池的 `uin⋄昵称` 清单（条目之间用 ~，字段之间用 ⋄；同一个字符分隔两级会把解析搞乱）。
-     * 每次读到列表都覆盖一次；交给主存后界面就能按名字选人。
+     * 存一份服务器好友池的 `uin⋄昵称` 清单（条目之间用 ~，字段之间用 ⋄）。
+     * - [full]=true（全量翻页）：整表覆盖并更新 `full_roster_at`，彻底避免 500+ 好友被短池截断；
+     * - [full]=false（短池 200 人）：只增量合并进现有名册、不覆盖后段好友，也不伪造全量刷新戳。
      */
-    fun rememberRoster(items: List<Pair<String, String>>) {
+    fun rememberRoster(items: List<Pair<String, String>>, full: Boolean = true) {
         if (items.isEmpty()) return       // 空回包不清掉已有的名册
-        val text = items.joinToString("~") { (uin, nick) -> "$uin⋄${nick.replace("⋄", "").replace("~", "").ifBlank { uin }}" }
-        prefs.edit().putString("roster", text).putString(KEY_ROSTER_AT, System.currentTimeMillis().toString()).apply()
+        val merged = if (full) {
+            items
+        } else {
+            val map = LinkedHashMap<String, String>()
+            roster().forEach { (u, n) -> map[u] = n }
+            items.forEach { (u, n) -> map[u] = n }
+            map.entries.map { it.key to it.value }
+        }
+        val text = merged.joinToString("~") { (uin, nick) -> "$uin⋄${nick.replace("⋄", "").replace("~", "").ifBlank { uin }}" }
+        val now = System.currentTimeMillis().toString()
+        val ed = prefs.edit().putString("roster", text).putString(KEY_ROSTER_AT, now)
+        if (full) ed.putString(KEY_FULL_ROSTER_AT, now)
+        ed.apply()
         syncUp()
     }
+
+    /** 最近一次全量翻页名册的时间戳（ms，0=尚未全量翻过）。 */
+    fun fullRosterAt(): Long = prefs.getString(KEY_FULL_ROSTER_AT, "")?.toLongOrNull() ?: 0L
 
     /** 名册：(uin, 显示名)。 */
     fun roster(): List<Pair<String, String>> =

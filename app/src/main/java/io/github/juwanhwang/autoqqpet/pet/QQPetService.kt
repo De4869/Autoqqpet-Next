@@ -44,6 +44,9 @@ class QQPetService(bridge: QQPetBridge) {
     /** 本人 UIN（用于把自己从好友候选里排除）。 */
     fun selfUin(): String = session.selfUin()
 
+    /** QQ 当前是否处于有效登录态（AppRuntime.isLogin()，防止被踢回登录页后仍带旧 UIN 发包）。 */
+    fun isLoggedIn(): Boolean = session.isLoggedIn()
+
     /** 发包入口类名（按形状发现的）；只供日志与“版本不适配”提示用。 */
     val entryName: String = bridge.entryName
 

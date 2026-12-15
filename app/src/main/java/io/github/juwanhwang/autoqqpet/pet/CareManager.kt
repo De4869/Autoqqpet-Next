@@ -12,17 +12,43 @@ import io.github.juwanhwang.autoqqpet.net.Proto
 internal object CareBan {
     const val BASE_MS = 15 * 60_000L
     const val MAX_MS = 6 * 60 * 60_000L
+    /** 全局写封禁在 DailyStore 中的键前缀（`write-ban-until` / `write-ban`）。 */
+    const val KEY_GLOBAL_WRITE = "write"
 
-    /** 服务端“封禁状态禁止写请求”的关键字（这种拒绝多撞几次也不会好）。 */
-    private val KEYWORDS = listOf("ban state", "forbit write", "forbid write")
-
-    fun isBanText(why: String): Boolean = KEYWORDS.any { why.contains(it, ignoreCase = true) }
+    fun isBanText(why: String): Boolean = PetResult.isWriteBanText(why)
 
     /** 第 [hits] 次撞 Ban 的冷却时长（hits 从 1 起）：15→30→60→120→240→360 分钟封顶。 */
     fun cooldownMs(hits: Int): Long {
         var ms = BASE_MS
         repeat((hits - 1).coerceIn(0, 10)) { ms = (ms * 2).coerceAtMost(MAX_MS) }
         return ms.coerceAtMost(MAX_MS)
+    }
+}
+
+/**
+ * 全局写封禁冷却态（针对 `Ban state forbit write req`）：
+ * 命中一次后立即对全链路写操作（喂食/洗澡/派活/回踩/踩踩/福袋/PK 等）统一退避，
+ * 避免某一通道停了、另一通道（如回踩）还顶风连撞加重风控；
+ * 冷却期间重复命中不重复升级（幂等），用户手动刷新/重开自动或重新登录恢复时立即清除并温和探测。
+ */
+class WriteBanState(private val daily: DailyStore?) {
+    private val ban = CareBanState(daily)
+
+    fun untilMs(): Long = ban.untilMs(CareBan.KEY_GLOBAL_WRITE)
+    fun cooling(nowMs: Long = System.currentTimeMillis()): Boolean = ban.cooling(CareBan.KEY_GLOBAL_WRITE, nowMs)
+    fun remainingMs(nowMs: Long = System.currentTimeMillis()): Long = ban.remainingMs(CareBan.KEY_GLOBAL_WRITE, nowMs)
+    fun hits(): Int = daily?.count("${CareBan.KEY_GLOBAL_WRITE}-ban") ?: 0
+
+    /**
+     * 记录一次全局写封禁：若当前已在冷却期内则保持现有到期时间不重复翻倍，返回 (本次是否新进入/升级冷却, 剩余毫秒)。
+     */
+    fun noteBan(nowMs: Long = System.currentTimeMillis()): Pair<Boolean, Long> {
+        if (cooling(nowMs)) return false to remainingMs(nowMs)
+        return true to ban.noteBan(CareBan.KEY_GLOBAL_WRITE, nowMs)
+    }
+
+    fun clear() {
+        ban.clear(CareBan.KEY_GLOBAL_WRITE)
     }
 }
 
@@ -89,11 +115,18 @@ class CareManager(
     /** 喂食 Ban 冷却还剩多少毫秒（0 = 没在冷却）。 */
     fun feedBanRemainingMs(): Long = ban.remainingMs(KEY_FEED_FAIL, System.currentTimeMillis())
 
-    /** 清连拒计数（风控解除后想立刻重试：`care op=reset`）。 */
+    /** 清连拒计数与 Ban 冷却（风控解除后想立刻重试：`care op=reset`）。 */
     fun reset() {
         daily?.setCount(KEY_FEED_FAIL, 0); daily?.setCount(KEY_BATH_FAIL, 0)
         daily?.setCount("$KEY_FEED_FAIL-announced", 0); daily?.setCount("$KEY_BATH_FAIL-announced", 0)
-        ban.clear(KEY_FEED_FAIL); ban.clear(KEY_BATH_FAIL)
+        resetBanCooldown()
+    }
+
+    /** 仅清 Ban 冷却（用户重新登录 / 手动重开自动 / 点击刷新时清除滞留冷却，立即温和探测一次）。 */
+    fun resetBanCooldown() {
+        ban.clear(KEY_FEED_FAIL)
+        ban.clear(KEY_BATH_FAIL)
+        WriteBanState(daily).clear()
     }
 
     /** 喂一颗饼干（缺货先补），以体力上涨为准。 */
@@ -114,7 +147,7 @@ class CareManager(
         val now = service.profile.values(withGold = false).hunger
         val ok = now > fromHunger
         log(if (ok) "🍖 喂食 ${fromHunger.toInt()}→${now.toInt()}" else "🍖 喂食无效(${fromHunger.toInt()}→${now.toInt()})：${r.describe()}")
-        if (ok) { daily?.setCount(KEY_FEED_FAIL, 0); ban.clear(KEY_FEED_FAIL) } else noteFail(KEY_FEED_FAIL, "喂食", r.describe())
+        if (ok) { daily?.setCount(KEY_FEED_FAIL, 0); ban.clear(KEY_FEED_FAIL); WriteBanState(daily).clear() } else noteFail(KEY_FEED_FAIL, "喂食", r.describe())
         return ok
     }
 
@@ -137,7 +170,7 @@ class CareManager(
         val now = replied?.toDouble() ?: run { pause(); service.profile.values(withGold = false).clean }
         val ok = now > fromClean
         log(if (ok) "🛁 洗澡 ${fromClean.toInt()}→${now.toInt()}" else "🛁 洗澡无效(${fromClean.toInt()}→${now.toInt()})：${r.describe()}")
-        if (ok) { daily?.setCount(KEY_BATH_FAIL, 0); ban.clear(KEY_BATH_FAIL) } else noteFail(KEY_BATH_FAIL, "洗澡", r.describe())
+        if (ok) { daily?.setCount(KEY_BATH_FAIL, 0); ban.clear(KEY_BATH_FAIL); WriteBanState(daily).clear() } else noteFail(KEY_BATH_FAIL, "洗澡", r.describe())
         return ok
     }
 

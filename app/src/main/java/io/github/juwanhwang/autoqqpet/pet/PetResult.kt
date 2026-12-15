@@ -31,9 +31,19 @@ sealed interface PetResult<out T> {
     }
 
     companion object {
+        /** 服务端“封禁状态禁止写请求”的关键字（全局统一口径，供风控写冷却与照顾冷却共用）。 */
+        private val WRITE_BAN_KEYWORDS = listOf("ban state", "forbit write", "forbid write")
+
+        fun isWriteBanText(why: String?): Boolean =
+            !why.isNullOrBlank() && WRITE_BAN_KEYWORDS.any { why.contains(it, ignoreCase = true) }
+
         /** 收到服务端业务拒绝码时的全局观察钩子（供全链路风控熔断监听，不改变 PetResult 返回语义）。 */
         @Volatile
         var onServerRejected: ((code: Int, message: String) -> Unit)? = null
+
+        /** 收到服务端临时写封禁（如 `Ban state forbit write req`）时的全局观察钩子。 */
+        @Volatile
+        var onWriteBan: ((message: String) -> Unit)? = null
 
         /** 包一层读调用：异常按类型归类。 */
         inline fun <T> read(block: () -> T): PetResult<T> = try {
@@ -50,9 +60,12 @@ sealed interface PetResult<out T> {
             Ok(block())
         } catch (e: QQPetBridge.ServerError) {
             onServerRejected?.invoke(e.code, e.detail)
+            if (isWriteBanText(e.detail)) onWriteBan?.invoke(e.detail)
             Rejected(e.code, e.detail)
         } catch (e: Throwable) {
-            Unverified(e.message ?: e.javaClass.simpleName)
+            val msg = e.message ?: e.javaClass.simpleName
+            if (isWriteBanText(msg)) onWriteBan?.invoke(msg)
+            Unverified(msg)
         }
     }
 }

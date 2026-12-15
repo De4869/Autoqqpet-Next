@@ -26,8 +26,14 @@ class FriendManager(
         private const val PK_PROBE = 8
         private const val POWER_TTL_MS = 6 * 3600_000L
         private const val SELF_POWER_TTL_MS = 3600_000L
+        /** 火花/全量刷新最多翻页数（每页 10 人，300 页 = 3000 好友上限，彻底突破 200 人短池限制）。 */
+        private const val FULL_ROSTER_MAX_PAGES = 300
         /** 火花名册多久全量翻一次（好友上千时一次要翻上百页）。 */
         private const val ROSTER_TTL_MS = 6 * 3600_000L
+        /** 同轮复用好友池缓存时长（避免一轮 tick 内 careRound/coinBagRound/pkOnce 连续 3 次重复拉 0x985d）。 */
+        private const val POOL_SHORT_TTL_MS = 60_000L
+        /** PK 扫完一轮找不到合格对手后的冷却时长（30 分钟，避免频繁扫 8 个好友战力 0x9b62）。 */
+        private const val PK_NO_OPP_COOLDOWN_MS = 30 * 60_000L
         /** 群成员池缓存时间：避免每轮 tick 反复翻 0x9b48_0（所选群变更时自动失效）。 */
         private const val GROUP_POOL_TTL_MS = 30 * 60_000L
 
@@ -59,6 +65,30 @@ class FriendManager(
     private var selfPowerAt = 0L
     private val powerCache = HashMap<String, Pair<Long, Long>>()   // petId → (战力, 读取时刻)
     private var groupPoolCache: Triple<Long, List<Long>, List<FriendApi.Friend>>? = null
+    private var shortPoolCache: Pair<Long, List<FriendApi.Friend>>? = null
+    @Volatile private var cachedAccountUin: String = selfUin.orEmpty()
+    @Volatile private var pkNoOppUntilMs: Long = 0L
+
+    private fun liveSelfUin(): String = runCatching { service.selfUin() }.getOrDefault("").ifBlank { selfUin.orEmpty() }
+
+    /** 检测运行中是否切换了 QQ 账号；若已切号则清空内存级好友/群/战力缓存，防止跨号串用旧缓存。 */
+    private fun ensureAccountCachesFresh(): String {
+        val cur = liveSelfUin()
+        if (cur.isNotEmpty() && cachedAccountUin.isNotEmpty() && cur != cachedAccountUin) {
+            shortPoolCache = null
+            groupPoolCache = null
+            patPoolCache = null
+            selfPowerCache = -1L
+            selfPowerAt = 0L
+            pkNoOppUntilMs = 0L
+            powerCache.clear()
+            log("🔄 好友缓存检测到 QQ 切号（$cachedAccountUin → $cur），已清空旧账号内存缓存")
+        }
+        if (cur.isNotEmpty()) cachedAccountUin = cur
+        return cur
+    }
+
+    private fun writeBlocked(): Boolean = !service.isLoggedIn() || WriteBanState(daily).cooling()
 
     /** 我方战力：三属性之和（0x9b62）优先，读不到退回 0x9ad4。 */
     fun selfPower(): Long {
@@ -82,16 +112,44 @@ class FriendManager(
         return p
     }
 
-    private fun pool(): List<FriendApi.Friend> {
+    private fun pool(forceFresh: Boolean = false): List<FriendApi.Friend> {
+        ensureAccountCachesFresh()
+        val now = System.currentTimeMillis()
+        if (!forceFresh) {
+            shortPoolCache?.let { (at, list) ->
+                if (list.isNotEmpty() && now - at < POOL_SHORT_TTL_MS) return list
+            }
+        }
         val p = PetResult.read { service.friend.pool() }.getOrNull().orEmpty()
-        if (p.isNotEmpty()) policy.rememberRoster(p.map { it.uin to it.displayName })
+        if (p.isNotEmpty()) {
+            shortPoolCache = now to p
+            policy.rememberRoster(p.map { it.uin to it.displayName }, full = false)
+        }
         return p
     }
 
-    private fun eligible(): List<FriendApi.Friend> = pool().filter { policy.isEligible(it.uin, selfUin) }
+    private fun eligible(): List<FriendApi.Friend> = pool().filter { policy.isEligible(it.uin, liveSelfUin()) }
 
-    /** 主动刷名册（QQ 启动与界面“刷新好友列表”）。 */
-    fun refreshRoster(): Int = pool().size
+    /** 主动刷名册（界面“刷新好友列表”）：走全量翻页（最多 3000 人），彻底解决 500+ 好友只看到前 200 人问题。 */
+    fun refreshRoster(): Int {
+        ensureAccountCachesFresh()
+        val res = PetResult.read { service.friend.poolDetailed(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull()
+        val p = res?.items.orEmpty()
+        if (p.isNotEmpty()) {
+            shortPoolCache = System.currentTimeMillis() to p
+            policy.rememberRoster(p.map { it.uin to it.displayName }, full = res?.complete == true)
+            return p.size
+        }
+        return policy.roster().size
+    }
+
+    /** QQ 冷启动用：仅在本地尚无全量名册或距上次全量刷新已超过 6 小时时才翻页，避免每次冷启动突发上百条 0x985d。 */
+    fun refreshRosterIfStale(now: Long = System.currentTimeMillis()): Int {
+        ensureAccountCachesFresh()
+        val cached = policy.roster()
+        if (cached.isNotEmpty() && now - policy.fullRosterAt() < ROSTER_TTL_MS) return 0
+        return refreshRoster()
+    }
 
     /** 刷新宠物群列表（0x9b47_0）并同步进主存供界面选群。 */
     fun refreshGroups(): List<PetGroup> {
@@ -140,6 +198,10 @@ class FriendManager(
         if (targets.isEmpty()) return 0
         var done = 0
         for (f in targets) {
+            if (writeBlocked()) {
+                log("⚠️ 群友踩踩中止：检测到离线或写封禁冷却")
+                break
+            }
             if (dailyCap > 0 && !policy.tryAcquire("group_poke", dailyCap)) break
             pace()
             val r = PetResult.write { service.friend.poke(f.uin) }
@@ -190,8 +252,15 @@ class FriendManager(
      * 省包：不再前后各读一次数值。输了拉黑（「PK 输了拉黑对方」开着时，用户定的）；读不出输赢不拉黑。
      */
     fun pkOnce(cap: Int = FriendPolicy.DAY_CAP_PK, marginPct: Int = 90, includeGroups: Boolean = false): Boolean {
+        if (writeBlocked() || !Caps.allows(policy.dayCount("pk"), cap)) return false
+        val now = System.currentTimeMillis()
+        if (now < pkNoOppUntilMs) return false
         service.ensurePetId()
-        val opp = pickOpponent(combinedPool(includeGroups), marginPct) ?: run { log("无通过名单的可用对手"); return false }
+        val opp = pickOpponent(combinedPool(includeGroups), marginPct) ?: run {
+            pkNoOppUntilMs = now + PK_NO_OPP_COOLDOWN_MS
+            log("无通过名单的可用对手（30 分钟内不再重复探测）")
+            return false
+        }
         if (!policy.tryAcquire("pk", cap)) return false
         val power = friendPower(opp)
         val sid = PetResult.write { service.story.startPk(opp.uin, opp.petId) }.getOrNull()?.storyId.orEmpty()
@@ -272,6 +341,10 @@ class FriendManager(
         else combinedPool(includeGroups).filter { policy.isEligible(it.uin, selfUin) }.shuffled().take(ROUND_FRIENDS)
         var done = 0
         for (f in targets) {
+            if (writeBlocked()) {
+                log("⚠️ 代照顾中止：检测到离线或写封禁冷却")
+                break
+            }
             if (f.petId.isEmpty()) continue
             val v = friendValues(f.petId) ?: continue
             val needFeed = v.hunger < floor
@@ -334,8 +407,9 @@ class FriendManager(
         var gold: Long? = null   // 第一袋开领前才读（没袋就不读）
         val budget = perRound.coerceAtLeast(1)   // 每轮上限（与火花踩同一个“每轮最多几人”），剩下的下一轮再领
 
-        // 领一袋。@return 还能不能继续（每轮上限或每日上限用完 → false，停下）
+        // 领一袋。@return 还能不能继续（每轮上限、每日上限用完、或写封禁/离线 → false，停下）
         fun claim(ownerPetId: String, label: String, bag: String): Boolean {
+            if (writeBlocked()) return false
             if (policy.bagSeen(bag)) return true
             if (opened >= budget) return false
             policy.markBag(bag)
@@ -374,14 +448,19 @@ class FriendManager(
     }
 
     /**
-     * 火花名册：好友列表 0x985d（不含陌生人）。好友可能上千 → **6 小时才全量翻一次页**（最多 150 页），平时用落盘的名册，
-     * 不让每轮火花都去翻几十页（R2：绝不放大请求量）。
+     * 火花名册：好友列表 0x985d（不含陌生人）。好友可能上千 → **6 小时才全量翻一次页**（最多 300 页 = 3000 人），
+     * 按 `fullRosterAt` 判定新鲜度，避免 200 人短池覆盖或伪造全量刷新戳导致 200~500 好友漏踩。
      */
     fun sparkRoster(now: Long = System.currentTimeMillis()): List<String> {
+        ensureAccountCachesFresh()
         val cached = policy.roster().map { it.first }
-        if (cached.isNotEmpty() && now - policy.rosterAt() < ROSTER_TTL_MS) return cached
-        val p = PetResult.read { service.friend.pool(maxPages = 150) }.getOrNull().orEmpty()
-        if (p.isNotEmpty()) { policy.rememberRoster(p.map { it.uin to it.displayName }); return p.map { it.uin } }
+        if (cached.isNotEmpty() && now - policy.fullRosterAt() < ROSTER_TTL_MS) return cached
+        val res = PetResult.read { service.friend.poolDetailed(maxPages = FULL_ROSTER_MAX_PAGES) }.getOrNull()
+        val p = res?.items.orEmpty()
+        if (p.isNotEmpty()) {
+            policy.rememberRoster(p.map { it.uin to it.displayName }, full = res?.complete == true)
+            return policy.roster().map { it.first }
+        }
         return cached
     }
 
@@ -419,6 +498,10 @@ class FriendManager(
         val names = sparks.associate { it.uin to it.nick } + policy.roster().toMap()
         var done = 0
         for (pair in plan) {
+            if (writeBlocked()) {
+                log("⚠️ 踩踩中止：检测到离线或写封禁冷却")
+                break
+            }
             val (uin, why) = pair
             if (dailyCap > 0 && !policy.tryAcquire("spark", dailyCap)) break
             pace()
@@ -480,6 +563,10 @@ class FriendManager(
         val names = sparks.associate { it.uin to it.nick } + policy.roster().toMap()
         var n = 0
         for (f in targets.take(perRound.coerceAtLeast(1))) {
+            if (writeBlocked()) {
+                log("⚠️ 摸好友中止：检测到离线或写封禁冷却")
+                break
+            }
             pace()
             val r = PetResult.write { service.friend.pat(f.uin, f.petId, now) }
             val name = f.displayName.ifBlank { names[f.uin] ?: f.uin }

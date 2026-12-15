@@ -26,6 +26,7 @@ class SideTasks(
     private val view: RunnerView,
     private val alerts: Alerts,
     private val log: (String) -> Unit,
+    private val writeBanCooling: () -> Boolean = { false },
 ) {
     companion object {
         private const val MAIL_EVERY_MS = 6 * 3600_000L
@@ -66,7 +67,7 @@ class SideTasks(
      * 没开福袋 / 好友通道不在 / 今天已领到上限 → 不用为它醒，返回 [Long.MAX_VALUE]。
      */
     fun coinBagWaitMs(now: Long = System.currentTimeMillis()): Long {
-        if (!config.coinBagOn || friends == null) return Long.MAX_VALUE
+        if (!config.coinBagOn || friends == null || writeBanCooling()) return Long.MAX_VALUE
         val cap = config.coinBagMaxPerDay
         if (cap > 0 && daily.count("coinbag") >= cap) return Long.MAX_VALUE
         val every = config.coinBagEveryMin.coerceAtLeast(1) * 60_000L
@@ -77,24 +78,25 @@ class SideTasks(
     fun runDue(): List<String> {
         val done = ArrayList<String>()
         fun step(on: Boolean, block: () -> String?) { if (on) runCatching { block()?.let { done += it } }.onFailure { log("🧹 杂事出错：${it.message}") } }
-        step(config.checkinFoodOn && daily.count("checkin_try") == 0) { checkin() }
-        step(config.svipGiftOn && daily.count("svip_try") == 0) { svipGift() }
-        step(config.diaryLikeOn && daily.count("diary_like_try") == 0) { diaryLike() }
-        step(config.dailyItemOn && daily.count("daily_item_try") == 0) { dailyItem() }
-        step(config.adGiftOn && daily.count("ad_gift_try") == 0) { adGift() }
-        step((config.mailClaimOn || config.mailCheckOn) && due("mail", MAIL_EVERY_MS) && mailDue()) { mail() }
+        fun writeAllowed(): Boolean = !writeBanCooling()
+        step(writeAllowed() && config.checkinFoodOn && daily.count("checkin_try") == 0) { checkin() }
+        step(writeAllowed() && config.svipGiftOn && daily.count("svip_try") == 0) { svipGift() }
+        step(writeAllowed() && config.diaryLikeOn && daily.count("diary_like_try") == 0) { diaryLike() }
+        step(writeAllowed() && config.dailyItemOn && daily.count("daily_item_try") == 0) { dailyItem() }
+        step(writeAllowed() && config.adGiftOn && daily.count("ad_gift_try") == 0) { adGift() }
+        step(writeAllowed() && (config.mailClaimOn || config.mailCheckOn) && due("mail", MAIL_EVERY_MS) && mailDue()) { mail() }
         step(config.attrReadOn && due("attrs", READ_EVERY_MS)) { readAttrs() }
         step(config.expReadOn && due("exp", READ_EVERY_MS)) { readExp() }
         step(config.hiredPollOn && due("notice", NOTICE_EVERY_MS)) { pollHired() }
         val f = friends
         if (f != null) {
             step((config.sparkOn || config.sparkRemindOn || (config.patOn && config.patSparkOnly)) && due("sparklist", SPARK_LIST_EVERY_MS)) { sparkList(f) }
-            step((config.sparkOn || config.sparkReturnOn) && due("spark", SPARK_EVERY_MS)) {
+            step(writeAllowed() && (config.sparkOn || config.sparkReturnOn) && due("spark", SPARK_EVERY_MS)) {
                 val n = f.sparkRound(config.sparkPerRound, config.sparkMaxPerDay, config.sparkReturnOn, f.cachedSparks(), dailyOn = config.sparkOn)
                 view.sparkProgress = SparkPolicy.progress(f.sparkRosterCached(), f.sparkRosterCached().filter { !f.sparkAllows(it) }.toSet(), f.pokedToday(), f.selfUinOrEmpty())
                 if (n > 0) "踩踩 $n 人" else null
             }
-            step(config.patOn && due("pat", SPARK_EVERY_MS)) {
+            step(writeAllowed() && config.patOn && due("pat", SPARK_EVERY_MS)) {
                 val sparks = f.cachedSparks()
                 if (config.patSparkOnly && sparks.isEmpty()) null   // 火花快照还没有：sparklist 步骤会刷（3 小时节流）
                 else {
@@ -103,16 +105,16 @@ class SideTasks(
                 }
             }
             sparkTonightStep(f)
-            step((config.friendCareOn || config.friendOneClickOn) && due("fcare", FRIEND_CARE_EVERY_MS)) {
+            step(writeAllowed() && (config.friendCareOn || config.friendOneClickOn) && due("fcare", FRIEND_CARE_EVERY_MS)) {
                 val n = f.careRound(config.friendCareFloor, config.friendCareMaxPerDay, oneClick = config.friendOneClickOn && !config.friendCareOn,
                     oneClickCap = config.friendOneClickMaxPerDay, push = config.feedPushOn, includeGroups = config.groupOn && config.groupCareOn)
                 if (n > 0) "代照顾好友 $n 次" else null
             }
-            step(config.coinBagOn && due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L)) {
+            step(writeAllowed() && config.coinBagOn && due("coinbag", config.coinBagEveryMin.coerceAtLeast(1) * 60_000L)) {
                 val n = f.coinBagRound(config.coinBagMaxPerDay, config.sparkPerRound, includeGroups = config.groupOn && config.groupCoinBagOn)
                 if (n > 0) "领福袋 $n 个" else null
             }
-            step(config.groupOn && config.groupPokeOn && due("grouppoke", SPARK_EVERY_MS)) {
+            step(writeAllowed() && config.groupOn && config.groupPokeOn && due("grouppoke", SPARK_EVERY_MS)) {
                 val n = f.groupPokeRound(config.sparkPerRound, config.groupPokeMaxPerDay)
                 if (n > 0) "群友踩踩 $n 人" else null
             }

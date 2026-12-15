@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v2.3.2-2B7DE9" alt="版本 v2.3.2">
+  <img src="https://img.shields.io/badge/Version-v2.4.0-2B7DE9" alt="版本 v2.4.0">
   <img src="https://img.shields.io/badge/Package-io.github.de4869.autoqqpet.next-4B8B3B" alt="独立包名可共存">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84" alt="Android 8.0 以上">
   <img src="https://img.shields.io/badge/LSPosed-模块-009688" alt="LSPosed 模块">
@@ -35,11 +35,19 @@
 >
 > - `Required Notice: Copyright © 2026 Juwan Hwang (https://github.com/Juwan-Hwang/Autoqqpet)`
 > - 延续原项目 [PolyForm Noncommercial License 1.0.0](LICENSE.md) 协议：**永久免费、严格非商用、不收集任何数据**。
+> - 亦感谢社区分支 [As-Care/Autoqqpet](https://github.com/As-Care/Autoqqpet) 在官方广告模块入口、求解器优化与可靠性修复方面的开源借鉴。
 > - 本分支的问题反馈请提交至 [De4869/Autoqqpet-Next/issues](https://github.com/De4869/Autoqqpet-Next/issues)，请勿打扰上游原仓库。
 
 ---
 
 ## 更新日志
+
+### v2.4.0
+
+- **根治写封禁卡死与重登录无法恢复**：命中服务端临时禁止写请求后全链路统一暂停写操作，避免回踩/踩踩继续顶风重试；修复开启「饱食不足马上喂」时体力充足仍被冷却锁死的问题，重登录、刷新或重开自动立即恢复探测。
+- **登录检测与防风控加固**：同步校验 QQ 真实登录态与冷启动宽限复检，新增零 Hook 账号下线原因记录、切号缓存隔离及轻量发包间隔，减少异常撞包。
+- **广告组件切换官方稳定入口**：改用 QQ 未混淆的原生激励视频模块，跨 QQ 版本更稳且支持历史补领即时取消。
+- **调度与大好友体验全面优化**：升级最优调度求解器与开工前预补给、修复 200+ 好友踩踩名册截断与排班保存回弹问题。
 
 ### v2.3.2
 

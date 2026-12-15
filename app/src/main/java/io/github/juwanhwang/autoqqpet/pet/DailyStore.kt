@@ -245,6 +245,7 @@ class DailyStore(context: Context) {
                 .remove("adv_gold_capped")  // 冒险金币到顶标记按天重开（累计/连段在 counts 里，随 counts 一起清）
                 .remove("feed-fail-ban-until")  // 照顾 Ban 冷却的到期时刻按天重开（命中次数在 counts 里同清）
                 .remove("bath-fail-ban-until")
+                .remove("write-ban-until")      // 全局写封禁冷却按天重开（命中次数 write-ban 在 counts 里同清）
                 .apply()
             dropOlderLogs()                 // 日志文件一天一个，保留 log_keep_days 天（默认 3）
         }

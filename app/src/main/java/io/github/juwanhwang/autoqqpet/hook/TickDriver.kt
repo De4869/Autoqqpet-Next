@@ -57,7 +57,7 @@ object TickDriver {
      * 请求跑一轮。[gen] 只对 `alarm` 有意义。[after] 在 tick 线程上、拿到结果后调用（日志用）。
      * @return 是否真的会跑（false = 被丢弃/合并）。
      */
-    fun request(source: String, gen: Int = -1, after: (String) -> Unit = {}): Boolean {
+    fun request(source: String, gen: Int = -1, force: Boolean = false, after: (String) -> Unit = {}): Boolean {
         if (!HostRuntime.autoEnabled) { PLog.i(TAG, "⏸ auto 未开启，$source 忽略"); return false }
         val alarm = source == AlarmScheduler.SRC_ALARM
         val sch = HostRuntime.scheduler as? AlarmScheduler
@@ -75,8 +75,8 @@ object TickDriver {
                 return false
             }
         }
-        when (gate.offer(source, exempt = alarm || source == "merged")) {
-            TickGate.Verdict.MERGED -> { note("⏭ $source：已有一轮在跑/排着，丢弃（跑完补一次）"); return false }
+        when (gate.offer(source, exempt = alarm || source == "merged" || force)) {
+            TickGate.Verdict.MERGED -> { note("⏭ $source：已有一轮在跑/排着，合并本次唤醒"); return false }
             TickGate.Verdict.TOO_SOON -> { note("⏭ $source：距上一轮不足 ${gate.minIntervalMs / 1000}s，丢弃（上一轮已排好下次唤醒）"); return false }
             TickGate.Verdict.RUN -> Unit
         }
@@ -95,7 +95,9 @@ object TickDriver {
                 runCatching { if (wl?.isHeld == true) wl.release() }
                 val mergedFrom = gate.done()
                 val dropped = AutoRunner.consumeDropped()
-                if (mergedFrom != null || dropped) {
+                val nextWake = sch?.nextWakeAt ?: 0L
+                if ((mergedFrom != null || dropped) && HostRuntime.autoEnabled &&
+                    !TickStatus.awaitingRetry(res, nextWake, System.currentTimeMillis())) {
                     // 排一次补跑（受代号管）：会顶掉本轮刚排的唤醒，但补跑那一轮会重新排，所以不会丢唤醒
                     runCatching { HostRuntime.scheduler?.scheduleAfter(gate.minIntervalMs, "merged:${mergedFrom ?: "lock"}") }
                     PLog.i(TAG, "↻ 期间有请求被合并（${mergedFrom ?: "lock"}），${gate.minIntervalMs / 1000}s 后补跑一次")
